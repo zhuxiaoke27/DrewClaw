@@ -22,23 +22,18 @@ export interface Message {
  */
 export function detectComplexity(
   message: string,
-  conversationHistory: Message[] = []
+  conversationHistory: Message[] = [],
 ): ComplexityDetectionResult {
   const trimmedMessage = message.trim();
 
-  // 1. Check message length (simple heuristic)
-  if (trimmedMessage.length < 10) {
-    return {
-      complexity: "simple",
-      confidence: 0.9,
-      reason: "Very short message (< 10 chars)",
-    };
-  }
-
-  // 2. Check if previous turn used tools (indicates complex workflow)
+  // 1. Check if previous turn used tools (indicates complex workflow)
   if (conversationHistory.length > 0) {
     const lastMessage = conversationHistory[conversationHistory.length - 1];
-    if (lastMessage.role === "assistant" && lastMessage.toolCalls && lastMessage.toolCalls.length > 0) {
+    if (
+      lastMessage.role === "assistant" &&
+      lastMessage.toolCalls &&
+      lastMessage.toolCalls.length > 0
+    ) {
       return {
         complexity: "complex",
         confidence: 0.95,
@@ -47,10 +42,12 @@ export function detectComplexity(
     }
   }
 
-  // 3. Intent keyword detection (enhanced)
+  // 2. Intent keyword detection (enhanced)
   const intentPatterns = {
-    simple: /^(好|ok|是|yes|不|no|谢谢|thanks|你好|hi|hello|再见|bye|继续|continue)$/i,
-    complex: /(写|创建|分析|帮我.*代码|生成|修改|优化|调试|实现|设计|重构|code|write|create|analyze|debug|implement|refactor)/i,
+    simple:
+      /^(好的?|ok|是的?|yes|不是?|no|谢谢你?|thanks|你好|hi|hello|再见|bye|继续|continue|嗯|对|行|可以|没问题|sure|yeah|yep|nope)$/i,
+    complex:
+      /(写|创建|分析|帮我.*代码|生成|修改|优化|调试|实现|设计|重构|code|write|create|analyze|debug|implement|refactor)/i,
     moderate: /(什么|how|why|为什么|解释|说明|介绍|查询|搜索|explain|describe|search)/i,
   };
 
@@ -81,8 +78,12 @@ export function detectComplexity(
     };
   }
 
-  // 4. Check for code blocks or technical content
-  if (trimmedMessage.includes("```") || trimmedMessage.includes("function") || trimmedMessage.includes("class")) {
+  // 3. Check for code blocks or technical content
+  if (
+    trimmedMessage.includes("```") ||
+    trimmedMessage.includes("function") ||
+    trimmedMessage.includes("class")
+  ) {
     return {
       complexity: "complex",
       confidence: 0.8,
@@ -90,7 +91,23 @@ export function detectComplexity(
     };
   }
 
-  // 5. Default to moderate for medium-length messages
+  // 4. Length-based fallback (only when no keyword matched)
+  if (trimmedMessage.length < 10) {
+    return {
+      complexity: "simple",
+      confidence: 0.9,
+      reason: "Very short message without complexity indicators",
+    };
+  }
+
+  if (trimmedMessage.length > 500) {
+    return {
+      complexity: "complex",
+      confidence: 0.75,
+      reason: "Very long message likely contains complex content",
+    };
+  }
+
   if (trimmedMessage.length < 50) {
     return {
       complexity: "simple",
@@ -99,7 +116,7 @@ export function detectComplexity(
     };
   }
 
-  // 6. Default to moderate for longer messages
+  // 5. Default to moderate for medium-length messages
   return {
     complexity: "moderate",
     confidence: 0.7,
@@ -112,7 +129,7 @@ export function detectComplexity(
  */
 export function selectPromptMode(
   complexity: ConversationComplexity,
-  fallbackEnabled: boolean = true
+  fallbackEnabled: boolean = true,
 ): {
   mode: "minimal" | "standard" | "full";
   fallback: boolean;
@@ -143,7 +160,7 @@ export function selectPromptMode(
  */
 export function detectComplexityEnhanced(
   message: string,
-  conversationHistory: Message[] = []
+  conversationHistory: Message[] = [],
 ): ComplexityDetectionResult {
   // Start with basic detection
   const basicResult = detectComplexity(message, conversationHistory);

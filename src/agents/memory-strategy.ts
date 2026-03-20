@@ -3,6 +3,7 @@
  * Determines which memory files to load based on conversation context
  */
 
+import { join } from "node:path";
 import type { ConversationComplexity } from "../auto-reply/complexity-detection.js";
 
 export type MemoryLoadMode = "none" | "minimal" | "full";
@@ -25,10 +26,11 @@ export interface Message {
 export function determineMemoryStrategy(
   message: string,
   conversationHistory: Message[] = [],
-  complexity?: ConversationComplexity
+  complexity?: ConversationComplexity,
 ): MemoryLoadStrategy {
   // 1. Check if message explicitly mentions memory/history
-  const memoryKeywords = /(记得|remember|之前|before|上次|last time|earlier|previously|我们.*说|we.*discussed)/i;
+  const memoryKeywords =
+    /(记得|remember|之前|before|上次|last time|earlier|previously|我们.*说|we.*discussed)/i;
   const needsMemory = memoryKeywords.test(message);
 
   if (needsMemory) {
@@ -115,19 +117,16 @@ export function getYesterdayMemoryFile(): string {
 /**
  * Resolve memory file paths based on strategy
  */
-export function resolveMemoryFiles(
-  strategy: MemoryLoadStrategy,
-  workspaceDir: string
-): string[] {
+export function resolveMemoryFiles(strategy: MemoryLoadStrategy, workspaceDir: string): string[] {
   const files: string[] = [];
 
   for (const file of strategy.files) {
     if (file === "memory/today.md") {
-      files.push(getTodayMemoryFile());
+      files.push(join(workspaceDir, getTodayMemoryFile()));
     } else if (file === "memory/yesterday.md") {
-      files.push(getYesterdayMemoryFile());
+      files.push(join(workspaceDir, getYesterdayMemoryFile()));
     } else {
-      files.push(file);
+      files.push(join(workspaceDir, file));
     }
   }
 
@@ -137,9 +136,7 @@ export function resolveMemoryFiles(
 /**
  * Estimate tokens saved by memory optimization
  */
-export function estimateMemoryTokensSaved(
-  strategy: MemoryLoadStrategy
-): number {
+export function estimateMemoryTokensSaved(strategy: MemoryLoadStrategy): number {
   // Rough estimates based on typical file sizes
   const tokenEstimates = {
     "MEMORY.md": 500, // Long-term memory
@@ -148,7 +145,8 @@ export function estimateMemoryTokensSaved(
   };
 
   // Calculate what would have been loaded (full strategy)
-  const fullLoadTokens = tokenEstimates["MEMORY.md"] +
+  const fullLoadTokens =
+    tokenEstimates["MEMORY.md"] +
     tokenEstimates["memory/today.md"] +
     tokenEstimates["memory/yesterday.md"];
 
@@ -157,9 +155,9 @@ export function estimateMemoryTokensSaved(
   for (const file of strategy.files) {
     if (file === "MEMORY.md") {
       actualTokens += tokenEstimates["MEMORY.md"];
-    } else if (file.includes("today")) {
+    } else if (file === "memory/today.md") {
       actualTokens += tokenEstimates["memory/today.md"];
-    } else if (file.includes("yesterday")) {
+    } else if (file === "memory/yesterday.md") {
       actualTokens += tokenEstimates["memory/yesterday.md"];
     }
   }

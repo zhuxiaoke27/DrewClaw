@@ -28,6 +28,7 @@
 ### 为什么选择 DrewClaw？
 
 如果你在使用 OpenClaw 时发现：
+
 - ✅ 一句"你好"就消耗大量 Token
 - ✅ 月度 AI 成本居高不下
 - ✅ 简单对话也要加载完整系统提示词
@@ -38,14 +39,14 @@
 
 ## 📊 优化效果对比
 
-| 场景 | OpenClaw | DrewClaw | 节省 |
-|------|----------|----------|------|
-| 简单问候 | ~5,000 tokens | ~1,000 tokens | **80%** |
-| 一般对话 | ~7,000 tokens | ~3,000 tokens | **57%** |
-| 复杂任务 | ~10,000 tokens | ~4,000 tokens | **60%** |
-| **月度成本** | **$450** | **$120** | **$330** |
+| 场景         | OpenClaw       | DrewClaw      | 节省     |
+| ------------ | -------------- | ------------- | -------- |
+| 简单问候     | ~5,000 tokens  | ~1,000 tokens | **80%**  |
+| 一般对话     | ~7,000 tokens  | ~3,000 tokens | **57%**  |
+| 复杂任务     | ~10,000 tokens | ~4,000 tokens | **60%**  |
+| **月度成本** | **$450**       | **$120**      | **$330** |
 
-*基于典型使用场景的保守估算*
+_基于典型使用场景的保守估算_
 
 ---
 
@@ -115,17 +116,19 @@ updateOptimizationFlags({
 利用 Claude API 的缓存机制，避免重复发送相同的系统提示词。
 
 **工作原理**：
+
 - 首次对话：正常发送系统提示词
 - 后续对话：从缓存读取（只需 10% 成本）
 - 自动处理缓存失效
 
 **代码示例**：
+
 ```typescript
 import { addCacheControlToSystemPrompt } from "./src/agents/prompt-caching.js";
 
 const systemPromptWithCache = addCacheControlToSystemPrompt(
   systemPrompt,
-  true // 启用缓存
+  true, // 启用缓存
 );
 ```
 
@@ -134,11 +137,13 @@ const systemPromptWithCache = addCacheControlToSystemPrompt(
 根据对话复杂度自动选择合适的提示词模板。
 
 **三种模式**：
+
 - **Minimal** - 简单问候、确认（~1,000 tokens）
 - **Standard** - 一般问答（~2,500 tokens）
 - **Full** - 复杂任务（~5,000 tokens）
 
 **代码示例**：
+
 ```typescript
 import { detectComplexity, selectPromptMode } from "./src/auto-reply/complexity-detection.js";
 
@@ -154,11 +159,13 @@ const promptConfig = selectPromptMode(result.complexity);
 智能判断需要加载哪些记忆文件，避免不必要的加载。
 
 **加载策略**：
+
 - **None** - 新对话且无需记忆
 - **Minimal** - 只加载今天的笔记
 - **Full** - 加载完整记忆（MEMORY.md + 今天 + 昨天）
 
 **代码示例**：
+
 ```typescript
 import { determineMemoryStrategy } from "./src/agents/memory-strategy.js";
 
@@ -176,10 +183,7 @@ DrewClaw 提供详细的 Token 使用追踪：
 ```typescript
 import { getMetricsSummary } from "./src/agents/usage-metrics.js";
 
-const summary = getMetricsSummary(
-  new Date("2026-03-01"),
-  new Date("2026-03-31")
-);
+const summary = getMetricsSummary(new Date("2026-03-01"), new Date("2026-03-31"));
 
 console.log(summary);
 // {
@@ -239,11 +243,13 @@ updateOptimizationFlags({
 ## 📚 文档
 
 ### 核心文档
+
 - [优化功能使用指南](src/config/OPTIMIZATION_README.md)
 - [集成示例代码](src/agents/optimization-integration-example.ts)
 - [优化计划详解](../DrewClaw_Optimization_Plan.md)
 
 ### API 文档
+
 - **功能开关**: `src/config/optimization-flags.ts`
 - **复杂度检测**: `src/auto-reply/complexity-detection.ts`
 - **记忆策略**: `src/agents/memory-strategy.ts`
@@ -308,6 +314,7 @@ pnpm tsgo
 DrewClaw 保留了 OpenClaw 的所有强大功能：
 
 ### 多渠道支持
+
 - WhatsApp, Telegram, Slack, Discord
 - Google Chat, Signal, iMessage, BlueBubbles
 - IRC, Microsoft Teams, Matrix, Feishu
@@ -316,6 +323,7 @@ DrewClaw 保留了 OpenClaw 的所有强大功能：
 - WebChat
 
 ### AI 能力
+
 - 文件读写和编辑
 - 代码执行和调试
 - 网络搜索和抓取
@@ -324,6 +332,7 @@ DrewClaw 保留了 OpenClaw 的所有强大功能：
 - Canvas 实时渲染
 
 ### 开发者友好
+
 - TypeScript + Node.js
 - 插件系统
 - 技能扩展
@@ -335,18 +344,21 @@ DrewClaw 保留了 OpenClaw 的所有强大功能：
 ## 💡 使用场景
 
 ### 个人助手
+
 - 日常问答和对话
 - 代码编写和调试
 - 文档整理和总结
 - 日程管理和提醒
 
 ### 团队协作
+
 - Slack/Discord 机器人
 - 代码审查助手
 - 文档生成工具
 - 知识库问答
 
 ### 开发工具
+
 - CLI 工具集成
 - Git 操作助手
 - 测试用例生成
@@ -369,6 +381,7 @@ DrewClaw 保留了 OpenClaw 的所有强大功能：
 ### v1.0.0 (2026-03-17)
 
 **新增功能**：
+
 - ✨ Prompt Caching 支持（60-70% token 节省）
 - ✨ 智能提示词加载（40-60% token 节省）
 - ✨ 记忆文件优化（20-35% token 节省）
@@ -376,11 +389,13 @@ DrewClaw 保留了 OpenClaw 的所有强大功能：
 - ✨ Token 使用指标追踪
 
 **优化**：
+
 - 🚀 整体 Token 消耗降低 70-80%
 - 🚀 响应速度提升（更少的 Token 处理）
 - 🚀 成本节省 $300-400/月（典型使用）
 
 **基于**：
+
 - OpenClaw v2026.3.14
 
 ---

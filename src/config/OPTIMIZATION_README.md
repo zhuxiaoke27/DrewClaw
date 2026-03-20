@@ -92,7 +92,7 @@ const provider = "anthropic";
 if (supportsPromptCaching(provider)) {
   const systemPromptWithCache = addCacheControlToSystemPrompt(
     systemPrompt,
-    true // enabled
+    true, // enabled
   );
 
   // Use systemPromptWithCache in API call
@@ -138,6 +138,7 @@ trackTokenUsage({
 Controls which optimizations are enabled and supports gradual rollout.
 
 **Key Functions:**
+
 - `getOptimizationFlags()` - Get current flags
 - `updateOptimizationFlags()` - Update flags at runtime
 - `isFeatureEnabled()` - Check if feature is enabled for a session
@@ -147,11 +148,13 @@ Controls which optimizations are enabled and supports gradual rollout.
 Analyzes message content to determine conversation complexity.
 
 **Complexity Levels:**
+
 - `simple` - Greetings, confirmations (use minimal prompt)
 - `moderate` - Questions, explanations (use standard prompt)
 - `complex` - Coding, analysis (use full prompt)
 
 **Key Functions:**
+
 - `detectComplexity()` - Basic detection
 - `detectComplexityEnhanced()` - Enhanced with conversation context
 - `selectPromptMode()` - Choose prompt template
@@ -161,11 +164,13 @@ Analyzes message content to determine conversation complexity.
 Determines which memory files to load based on context.
 
 **Load Modes:**
+
 - `none` - No memory files
 - `minimal` - Today's notes only
 - `full` - MEMORY.md + today + yesterday
 
 **Key Functions:**
+
 - `determineMemoryStrategy()` - Choose loading strategy
 - `resolveMemoryFiles()` - Get actual file paths
 - `estimateMemoryTokensSaved()` - Calculate savings
@@ -175,6 +180,7 @@ Determines which memory files to load based on context.
 Adds cache control markers for Claude API.
 
 **Key Functions:**
+
 - `addCacheControlToSystemPrompt()` - Add cache marker to prompt
 - `addCacheControlToTools()` - Add cache marker to tools
 - `supportsPromptCaching()` - Check provider support
@@ -185,6 +191,7 @@ Adds cache control markers for Claude API.
 Tracks detailed token usage for optimization analysis.
 
 **Key Functions:**
+
 - `trackTokenUsage()` - Record metrics
 - `getSessionMetrics()` - Get metrics for a session
 - `getMetricsSummary()` - Get aggregated summary
@@ -272,8 +279,7 @@ import { isFeatureEnabled } from "./config/optimization-flags.js";
 
 async function makeAPICall(systemPrompt: string, sessionId: string) {
   const shouldCache =
-    supportsPromptCaching(provider) &&
-    isFeatureEnabled("promptCaching", sessionId);
+    supportsPromptCaching(provider) && isFeatureEnabled("promptCaching", sessionId);
 
   const promptContent = shouldCache
     ? addCacheControlToSystemPrompt(systemPrompt, true)
@@ -433,12 +439,12 @@ pnpm test src/auto-reply/complexity-detection.test.ts
 
 Expected token savings:
 
-| Optimization | Token Savings | Confidence |
-|--------------|---------------|------------|
-| Prompt Caching | 60-70% | High |
-| Smart Prompt Loading | 40-60% | Medium |
-| Memory Optimization | 20-35% | Medium |
-| **Combined** | **70-80%** | High |
+| Optimization         | Token Savings | Confidence |
+| -------------------- | ------------- | ---------- |
+| Prompt Caching       | 60-70%        | High       |
+| Smart Prompt Loading | 40-60%        | Medium     |
+| Memory Optimization  | 20-35%        | Medium     |
+| **Combined**         | **70-80%**    | High       |
 
 ## Notes
 
@@ -450,5 +456,6 @@ Expected token savings:
 ## Support
 
 For issues or questions, refer to:
+
 - `/Users/zhuhaozheng/openclaw_test/DrewClaw_Optimization_Plan.md`
 - `/Users/zhuhaozheng/openclaw_test/README_OPTIMIZATION.md`
