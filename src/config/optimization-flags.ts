@@ -48,6 +48,16 @@ export const DEFAULT_OPTIMIZATION_FLAGS: OptimizationFlags = {
 /** Current optimization flags (can be updated at runtime) */
 let currentFlags: OptimizationFlags = { ...DEFAULT_OPTIMIZATION_FLAGS };
 
+/** Cache for rollout decisions when no sessionId is provided */
+const rolloutCache = new Map<string, boolean>();
+
+/**
+ * Clamp a number to [min, max]
+ */
+function clamp(value: number, min: number, max: number): number {
+  return Math.min(max, Math.max(min, value));
+}
+
 /**
  * Get current optimization flags
  */
@@ -55,15 +65,32 @@ export function getOptimizationFlags(): Readonly<OptimizationFlags> {
   return currentFlags;
 }
 
+/** Deep partial type for nested flag updates */
+type DeepPartial<T> = {
+  [P in keyof T]?: T[P] extends object ? Partial<T[P]> : T[P];
+};
+
 /**
  * Update optimization flags at runtime
  */
-export function updateOptimizationFlags(
-  updates: Partial<OptimizationFlags>
-): void {
+export function updateOptimizationFlags(updates: DeepPartial<OptimizationFlags>): void {
   currentFlags = {
-    ...currentFlags,
-    ...updates,
+    promptCaching: {
+      ...currentFlags.promptCaching,
+      ...updates.promptCaching,
+      // Clamp rolloutPercentage to valid range
+      ...(updates.promptCaching?.rolloutPercentage !== undefined && {
+        rolloutPercentage: clamp(updates.promptCaching.rolloutPercentage, 0, 100),
+      }),
+    },
+    smartPromptLoading: {
+      ...currentFlags.smartPromptLoading,
+      ...updates.smartPromptLoading,
+    },
+    memoryOptimization: {
+      ...currentFlags.memoryOptimization,
+      ...updates.memoryOptimization,
+    },
   };
 }
 
@@ -72,6 +99,7 @@ export function updateOptimizationFlags(
  */
 export function resetOptimizationFlags(): void {
   currentFlags = { ...DEFAULT_OPTIMIZATION_FLAGS };
+  rolloutCache.clear();
 }
 
 /**
@@ -80,7 +108,7 @@ export function resetOptimizationFlags(): void {
  */
 export function isFeatureEnabled(
   featureName: keyof OptimizationFlags,
-  sessionId?: string
+  sessionId?: string,
 ): boolean {
   const feature = currentFlags[featureName];
 
@@ -90,7 +118,7 @@ export function isFeatureEnabled(
 
   // For prompt caching, check rollout percentage
   if (featureName === "promptCaching") {
-    const rollout = feature.rolloutPercentage;
+    const rollout = currentFlags.promptCaching.rolloutPercentage;
     if (rollout >= 100) {
       return true;
     }
@@ -101,11 +129,17 @@ export function isFeatureEnabled(
     // Use session ID hash for consistent rollout
     if (sessionId) {
       const hash = hashString(sessionId);
-      return (hash % 100) < rollout;
+      return hash % 100 < rollout;
     }
 
-    // No session ID, use random
-    return Math.random() * 100 < rollout;
+    // No session ID: cache the random decision for consistency within the process
+    const cacheKey = `${featureName}:${rollout}`;
+    if (rolloutCache.has(cacheKey)) {
+      return rolloutCache.get(cacheKey)!;
+    }
+    const decision = Math.random() * 100 < rollout;
+    rolloutCache.set(cacheKey, decision);
+    return decision;
   }
 
   return true;

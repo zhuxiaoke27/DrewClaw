@@ -4,8 +4,6 @@
  * into the existing codebase without modifying system prompt files
  */
 
-import { getOptimizationFlags, isFeatureEnabled } from "../config/optimization-flags.js";
-import { detectComplexity, selectPromptMode } from "../auto-reply/complexity-detection.js";
 import { determineMemoryStrategy, resolveMemoryFiles } from "../agents/memory-strategy.js";
 import {
   addCacheControlToSystemPrompt,
@@ -13,20 +11,39 @@ import {
   supportsPromptCaching,
   estimateCacheHitRate,
 } from "../agents/prompt-caching.js";
+import type { ContentBlockWithCache } from "../agents/prompt-caching.js";
 import { trackTokenUsage } from "../agents/usage-metrics.js";
+import { detectComplexity, selectPromptMode } from "../auto-reply/complexity-detection.js";
+import {
+  getOptimizationFlags,
+  isFeatureEnabled,
+  updateOptimizationFlags,
+} from "../config/optimization-flags.js";
+
+interface ApiUsage {
+  input_tokens?: number;
+  output_tokens?: number;
+  cache_read_input_tokens?: number;
+  cache_creation_input_tokens?: number;
+}
 
 /**
  * Example: Integrate optimizations into message handling
  */
 export async function handleMessageWithOptimizations(params: {
   message: string;
-  conversationHistory: Array<{ role: string; content: string; toolCalls?: unknown[] }>;
+  conversationHistory: Array<{
+    role: "user" | "assistant" | "system";
+    content: string;
+    toolCalls?: unknown[];
+  }>;
   sessionId: string;
   provider: string;
+  model: string;
   workspaceDir: string;
   buildSystemPrompt: (mode: string) => string;
   loadMemoryFiles: (files: string[]) => Promise<string>;
-  makeAPICall: (request: unknown) => Promise<unknown>;
+  makeAPICall: (request: unknown) => Promise<{ usage?: ApiUsage; [key: string]: unknown }>;
 }) {
   const flags = getOptimizationFlags();
   const startTime = Date.now();
@@ -53,13 +70,15 @@ export async function handleMessageWithOptimizations(params: {
     const memoryStrategy = determineMemoryStrategy(
       params.message,
       params.conversationHistory,
-      complexity
+      complexity,
     );
 
     const memoryFiles = resolveMemoryFiles(memoryStrategy, params.workspaceDir);
     memoryFilesLoaded = memoryFiles;
 
-    console.log(`[Optimization] Memory strategy: ${memoryStrategy.mode}, files: ${memoryFiles.length}`);
+    console.log(
+      `[Optimization] Memory strategy: ${memoryStrategy.mode}, files: ${memoryFiles.length}`,
+    );
 
     // Load selected memory files
     memoryContent = await params.loadMemoryFiles(memoryFiles);
@@ -77,7 +96,7 @@ export async function handleMessageWithOptimizations(params: {
   let systemPrompt = params.buildSystemPrompt(promptMode);
 
   // Step 4: Add prompt caching (if enabled and supported)
-  let systemPromptContent: string | unknown = systemPrompt;
+  let systemPromptContent: string | ContentBlockWithCache[] = systemPrompt;
   const shouldCache =
     flags.promptCaching.enabled &&
     supportsPromptCaching(params.provider) &&
@@ -93,21 +112,19 @@ export async function handleMessageWithOptimizations(params: {
   const toolsWithCache = shouldCache ? addCacheControlToTools(tools, true) : tools;
 
   const apiRequest = {
-    model: "claude-sonnet-4-6",
+    model: params.model,
     system: systemPromptContent,
-    messages: [
-      ...params.conversationHistory,
-      { role: "user", content: params.message },
-    ],
+    messages: [...params.conversationHistory, { role: "user", content: params.message }],
     tools: toolsWithCache,
     max_tokens: 4096,
   };
 
   // Step 6: Make API call
   const response = await params.makeAPICall(apiRequest);
+  const usage = response.usage;
 
   // Step 7: Track metrics
-  const timeSinceLastMessage = params.conversationHistory.length > 0 ? 60000 : 0; // Estimate
+  const timeSinceLastMessage = Date.now() - startTime;
   const cacheHitRate = shouldCache
     ? estimateCacheHitRate(params.conversationHistory.length, timeSinceLastMessage)
     : 0;
@@ -123,8 +140,8 @@ export async function handleMessageWithOptimizations(params: {
       userMessage: estimateTokens(params.message),
       other: 0,
     },
-    completionTokens: (response as any).usage?.output_tokens || 0,
-    cacheReadTokens: (response as any).usage?.cache_read_input_tokens,
+    completionTokens: usage?.output_tokens || 0,
+    cacheReadTokens: usage?.cache_read_input_tokens,
     cacheHitRate,
     conversationLength: params.conversationHistory.length,
     messageComplexity: complexity,
@@ -135,7 +152,7 @@ export async function handleMessageWithOptimizations(params: {
       smartPromptLoading: flags.smartPromptLoading.enabled,
       memoryOptimization: flags.memoryOptimization.enabled,
     },
-    estimatedCost: calculateCost((response as any).usage),
+    estimatedCost: calculateCost(usage),
   });
 
   const duration = Date.now() - startTime;
@@ -147,7 +164,9 @@ export async function handleMessageWithOptimizations(params: {
 /**
  * Get tools based on prompt mode
  */
-function getToolsForPromptMode(mode: "minimal" | "standard" | "full"): Array<{ name: string; description: string }> {
+function getToolsForPromptMode(
+  mode: "minimal" | "standard" | "full",
+): Array<{ name: string; description: string }> {
   const basicTools = [
     { name: "read", description: "Read files" },
     { name: "write", description: "Write files" },
@@ -196,13 +215,10 @@ function estimateHistoryTokens(history: Array<{ role: string; content: string }>
 /**
  * Calculate cost based on usage
  */
-function calculateCost(usage: {
-  input_tokens?: number;
-  output_tokens?: number;
-  cache_read_input_tokens?: number;
-  cache_creation_input_tokens?: number;
-}): number {
-  if (!usage) return 0;
+function calculateCost(usage?: ApiUsage): number {
+  if (!usage) {
+    return 0;
+  }
 
   // Claude Sonnet 4.6 pricing (example)
   const INPUT_COST_PER_1M = 3.0; // $3 per 1M input tokens
@@ -213,7 +229,8 @@ function calculateCost(usage: {
   const inputCost = ((usage.input_tokens || 0) / 1_000_000) * INPUT_COST_PER_1M;
   const outputCost = ((usage.output_tokens || 0) / 1_000_000) * OUTPUT_COST_PER_1M;
   const cacheReadCost = ((usage.cache_read_input_tokens || 0) / 1_000_000) * CACHE_READ_COST_PER_1M;
-  const cacheWriteCost = ((usage.cache_creation_input_tokens || 0) / 1_000_000) * CACHE_WRITE_COST_PER_1M;
+  const cacheWriteCost =
+    ((usage.cache_creation_input_tokens || 0) / 1_000_000) * CACHE_WRITE_COST_PER_1M;
 
   return inputCost + outputCost + cacheReadCost + cacheWriteCost;
 }
@@ -222,8 +239,6 @@ function calculateCost(usage: {
  * Example: Initialize optimizations on startup
  */
 export function initializeOptimizations() {
-  const { updateOptimizationFlags } = require("../config/optimization-flags.js");
-
   // Start with conservative settings
   updateOptimizationFlags({
     promptCaching: {
@@ -249,8 +264,6 @@ export function initializeOptimizations() {
  * Example: Gradually increase rollout
  */
 export function increaseRollout(percentage: number) {
-  const { updateOptimizationFlags } = require("../config/optimization-flags.js");
-
   updateOptimizationFlags({
     promptCaching: {
       enabled: true,
@@ -265,8 +278,6 @@ export function increaseRollout(percentage: number) {
  * Example: Enable all optimizations
  */
 export function enableAllOptimizations() {
-  const { updateOptimizationFlags } = require("../config/optimization-flags.js");
-
   updateOptimizationFlags({
     promptCaching: {
       enabled: true,

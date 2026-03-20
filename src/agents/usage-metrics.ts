@@ -3,8 +3,6 @@
  * Extends the existing usage.ts with detailed breakdown
  */
 
-import type { NormalizedUsage } from "./usage.js";
-
 export interface TokenUsageMetrics {
   timestamp: string;
   sessionId: string;
@@ -100,8 +98,8 @@ export function trackTokenUsage(metrics: TokenUsageMetrics): void {
   if (process.env.DEBUG_TOKEN_METRICS === "1") {
     console.log("[Token Metrics]", {
       sessionId: metrics.sessionId,
-      total: Object.values(metrics.promptTokens).reduce((a, b) => a + b, 0) +
-        metrics.completionTokens,
+      total:
+        Object.values(metrics.promptTokens).reduce((a, b) => a + b, 0) + metrics.completionTokens,
       cacheHit: metrics.cacheHitRate,
       complexity: metrics.messageComplexity,
       mode: metrics.promptMode,
@@ -119,10 +117,7 @@ export function getSessionMetrics(sessionId: string): TokenUsageMetrics[] {
 /**
  * Get metrics summary for a time period
  */
-export function getMetricsSummary(
-  startDate: Date,
-  endDate: Date
-): OptimizationMetricsSummary {
+export function getMetricsSummary(startDate: Date, endDate: Date): OptimizationMetricsSummary {
   const periodMetrics = metricsStore.filter((m) => {
     const timestamp = new Date(m.timestamp);
     return timestamp >= startDate && timestamp <= endDate;
@@ -151,9 +146,11 @@ export function getMetricsSummary(
 
   // Calculate cache hit rate
   const metricsWithCache = periodMetrics.filter((m) => m.cacheHitRate !== undefined);
-  const avgCacheHitRate = metricsWithCache.length > 0
-    ? metricsWithCache.reduce((sum, m) => sum + (m.cacheHitRate || 0), 0) / metricsWithCache.length
-    : 0;
+  const avgCacheHitRate =
+    metricsWithCache.length > 0
+      ? metricsWithCache.reduce((sum, m) => sum + (m.cacheHitRate || 0), 0) /
+        metricsWithCache.length
+      : 0;
 
   // Calculate conversation distribution
   const complexityCount = {
@@ -184,23 +181,33 @@ export function getMetricsSummary(
 }
 
 /**
- * Calculate tokens saved by optimizations
+ * Calculate tokens saved by optimizations.
+ * Cache savings: uses actual cacheReadTokens * 0.9 (90% discount on cached reads).
+ * Prompt loading savings: only counted when a baseline "full" metric exists in the same period.
  */
 function calculateTokensSaved(metrics: TokenUsageMetrics[]): number {
+  // Derive baseline from actual "full" mode metrics in this period (if any)
+  const fullModeMetrics = metrics.filter((m) => m.promptMode === "full");
+  const baselinePromptTokens =
+    fullModeMetrics.length > 0
+      ? fullModeMetrics.reduce(
+          (sum, m) => sum + Object.values(m.promptTokens).reduce((a, b) => a + b, 0),
+          0,
+        ) / fullModeMetrics.length
+      : 0;
+
   return metrics.reduce((sum, m) => {
     let saved = 0;
 
-    // Tokens saved by cache hits
+    // Tokens saved by cache hits (cache reads cost 10%, so 90% is saved)
     if (m.cacheReadTokens) {
-      saved += m.cacheReadTokens;
+      saved += m.cacheReadTokens * 0.9;
     }
 
-    // Tokens saved by smart prompt loading
-    if (m.promptMode === "minimal" || m.promptMode === "standard") {
-      // Estimate: full prompt is ~5000 tokens, minimal is ~1000, standard is ~2500
-      const fullPromptTokens = 5000;
+    // Tokens saved by smart prompt loading (compare against measured baseline)
+    if (baselinePromptTokens > 0 && (m.promptMode === "minimal" || m.promptMode === "standard")) {
       const actualPromptTokens = Object.values(m.promptTokens).reduce((a, b) => a + b, 0);
-      saved += Math.max(0, fullPromptTokens - actualPromptTokens);
+      saved += Math.max(0, baselinePromptTokens - actualPromptTokens);
     }
 
     return sum + saved;

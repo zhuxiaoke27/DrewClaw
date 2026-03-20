@@ -25,7 +25,7 @@ export interface SystemMessageWithCache {
  */
 export function addCacheControlToSystemPrompt(
   systemPrompt: string,
-  enabled: boolean = true
+  enabled: boolean = true,
 ): string | ContentBlockWithCache[] {
   if (!enabled) {
     return systemPrompt;
@@ -47,20 +47,22 @@ export function addCacheControlToSystemPrompt(
  */
 export function addCacheControlToTools<T extends { name: string; description?: string }>(
   tools: T[],
-  enabled: boolean = true
+  enabled: boolean = true,
 ): T[] {
   if (!enabled || tools.length === 0) {
     return tools;
   }
 
   // Add cache_control to the last tool (Claude caches from the marker backwards)
+  // Spread into a new object to avoid mutating the original tool
   const toolsWithCache = [...tools];
   const lastTool = toolsWithCache[toolsWithCache.length - 1];
 
   if (lastTool) {
-    (lastTool as T & { cache_control?: CacheControlBlock }).cache_control = {
-      type: "ephemeral",
-    };
+    toolsWithCache[toolsWithCache.length - 1] = {
+      ...lastTool,
+      cache_control: { type: "ephemeral" },
+    } as T;
   }
 
   return toolsWithCache;
@@ -71,7 +73,7 @@ export function addCacheControlToTools<T extends { name: string; description?: s
  */
 export function estimateCacheHitRate(
   conversationLength: number,
-  timeSinceLastMessage: number // in milliseconds
+  timeSinceLastMessage: number, // in milliseconds
 ): number {
   // Cache typically expires after 5-10 minutes
   const CACHE_EXPIRY_MS = 5 * 60 * 1000; // 5 minutes
@@ -92,11 +94,14 @@ export function estimateCacheHitRate(
 
 /**
  * Calculate tokens saved by caching
+ *
+ * Cache reads are charged at 10% of the normal input token rate.
+ * tokensSaved represents the equivalent input tokens NOT billed at full price.
  */
 export function calculateCacheSavings(
   systemPromptTokens: number,
   toolsTokens: number,
-  cacheHit: boolean
+  cacheHit: boolean,
 ): {
   cacheReadTokens: number;
   cacheWriteTokens: number;
@@ -104,8 +109,12 @@ export function calculateCacheSavings(
 } {
   const totalCacheableTokens = systemPromptTokens + toolsTokens;
 
+  if (totalCacheableTokens <= 0) {
+    return { cacheReadTokens: 0, cacheWriteTokens: 0, tokensSaved: 0 };
+  }
+
   if (!cacheHit) {
-    // First request: write to cache
+    // First request: write to cache, no savings yet
     return {
       cacheReadTokens: 0,
       cacheWriteTokens: totalCacheableTokens,
@@ -114,9 +123,9 @@ export function calculateCacheSavings(
   }
 
   // Subsequent request: read from cache
-  // Cache reads are charged at 10% of normal rate
-  const cacheReadCost = totalCacheableTokens * 0.1;
-  const tokensSaved = totalCacheableTokens - cacheReadCost;
+  // Cache reads cost 10% of normal input token rate
+  // So we save 90% of the tokens that would have been billed at full price
+  const tokensSaved = totalCacheableTokens * 0.9;
 
   return {
     cacheReadTokens: totalCacheableTokens,
