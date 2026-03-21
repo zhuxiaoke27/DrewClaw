@@ -2,7 +2,8 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { AgentMessage } from "@mariozechner/pi-agent-core";
-import type { Api, Model } from "@mariozechner/pi-ai";
+import type { StreamFn } from "@mariozechner/pi-agent-core";
+import { type Api, type Context, type Model } from "@mariozechner/pi-ai";
 import type {
   AuthStorage,
   ExtensionContext,
@@ -10,6 +11,10 @@ import type {
   ToolDefinition,
 } from "@mariozechner/pi-coding-agent";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  resetOptimizationFlags,
+  updateOptimizationFlags,
+} from "../../../config/optimization-flags.js";
 import type {
   AssembleResult,
   BootstrapResult,
@@ -18,8 +23,15 @@ import type {
   IngestBatchResult,
   IngestResult,
 } from "../../../context-engine/types.js";
+import type { EmbeddedContextFile } from "../../pi-embedded-helpers.js";
 import { createHostSandboxFsBridge } from "../../test-helpers/host-sandbox-fs-bridge.js";
 import { createPiToolsSandboxContext } from "../../test-helpers/pi-tools-sandbox-context.js";
+import type { WorkspaceBootstrapFile } from "../../workspace.js";
+
+type BootstrapContextResult = {
+  bootstrapFiles: WorkspaceBootstrapFile[];
+  contextFiles: EmbeddedContextFile[];
+};
 
 const hoisted = vi.hoisted(() => {
   const spawnSubagentDirectMock = vi.fn();
@@ -28,6 +40,37 @@ const hoisted = vi.hoisted(() => {
   const resolveSandboxContextMock = vi.fn();
   const subscribeEmbeddedPiSessionMock = vi.fn();
   const acquireSessionWriteLockMock = vi.fn();
+  const resolveBootstrapContextForRunMock = vi.fn<() => Promise<BootstrapContextResult>>(
+    async () => ({
+      bootstrapFiles: [],
+      contextFiles: [],
+    }),
+  );
+  const promptCachingState: {
+    payload?: Record<string, unknown>;
+    options?: Record<string, unknown>;
+  } = {};
+  const streamSimpleMock = vi.fn((model: unknown, _context: unknown, options?: unknown) => {
+    promptCachingState.options = options as Record<string, unknown> | undefined;
+    const onPayload = (
+      options as
+        | { onPayload?: ((payload: Record<string, unknown>, model: unknown) => void) | undefined }
+        | undefined
+    )?.onPayload;
+    if (promptCachingState.payload && onPayload) {
+      onPayload(promptCachingState.payload, model);
+    }
+    return {
+      async result() {
+        return {
+          role: "assistant",
+          content: [{ type: "text", text: "" }],
+          stopReason: "end_turn",
+        };
+      },
+      async *[Symbol.asyncIterator]() {},
+    };
+  });
   const sessionManager = {
     getLeafEntry: vi.fn(() => null),
     branch: vi.fn(),
@@ -42,7 +85,19 @@ const hoisted = vi.hoisted(() => {
     resolveSandboxContextMock,
     subscribeEmbeddedPiSessionMock,
     acquireSessionWriteLockMock,
+    resolveBootstrapContextForRunMock,
+    promptCachingState,
+    streamSimpleMock,
     sessionManager,
+  };
+});
+
+vi.mock("@mariozechner/pi-ai", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@mariozechner/pi-ai")>();
+
+  return {
+    ...actual,
+    streamSimple: hoisted.streamSimpleMock as unknown as typeof actual.streamSimple,
   };
 });
 
@@ -94,7 +149,7 @@ vi.mock("../../../infra/net/undici-global-dispatcher.js", () => ({
 
 vi.mock("../../bootstrap-files.js", () => ({
   makeBootstrapWarn: () => () => {},
-  resolveBootstrapContextForRun: async () => ({ bootstrapFiles: [], contextFiles: [] }),
+  resolveBootstrapContextForRun: hoisted.resolveBootstrapContextForRunMock,
 }));
 
 vi.mock("../../skills.js", () => ({
@@ -161,6 +216,7 @@ vi.mock("../wait-for-idle-before-flush.js", () => ({
 vi.mock("../runs.js", () => ({
   setActiveEmbeddedRun: () => {},
   clearActiveEmbeddedRun: () => {},
+  updateActiveEmbeddedRunSnapshot: () => {},
 }));
 
 vi.mock("./images.js", () => ({
@@ -176,9 +232,11 @@ vi.mock("../../system-prompt-params.js", () => ({
   }),
 }));
 
-vi.mock("../../system-prompt-report.js", () => ({
-  buildSystemPromptReport: () => undefined,
-}));
+vi.mock("../../system-prompt-report.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../system-prompt-report.js")>();
+
+  return actual;
+});
 
 vi.mock("../system-prompt.js", () => ({
   applySystemPromptOverrideToSession: () => {},
@@ -221,7 +279,7 @@ type MutableSession = {
   isCompacting: boolean;
   isStreaming: boolean;
   agent: {
-    streamFn?: unknown;
+    streamFn?: StreamFn;
     replaceMessages: (messages: unknown[]) => void;
   };
   prompt: (prompt: string, options?: { images?: unknown[] }) => Promise<void>;
@@ -266,6 +324,13 @@ function resetEmbeddedAttemptHarness(
   hoisted.createAgentSessionMock.mockReset();
   hoisted.sessionManagerOpenMock.mockReset().mockReturnValue(hoisted.sessionManager);
   hoisted.resolveSandboxContextMock.mockReset();
+  hoisted.resolveBootstrapContextForRunMock.mockReset().mockResolvedValue({
+    bootstrapFiles: [],
+    contextFiles: [],
+  });
+  hoisted.promptCachingState.payload = undefined;
+  hoisted.promptCachingState.options = undefined;
+  hoisted.streamSimpleMock.mockClear();
   hoisted.acquireSessionWriteLockMock.mockReset().mockResolvedValue({
     release: async () => {},
   });
@@ -355,6 +420,15 @@ const cacheTtlEligibleModel = {
   input: ["text"],
 } as unknown as Model<Api>;
 
+const anthropicPromptCachingModel = {
+  api: "anthropic-messages",
+  provider: "anthropic",
+  id: "claude-sonnet-4-6",
+  compat: {},
+  contextWindow: 8192,
+  input: ["text"],
+} as unknown as Model<Api>;
+
 describe("runEmbeddedAttempt sessions_spawn workspace inheritance", () => {
   const tempPaths: string[] = [];
 
@@ -363,9 +437,11 @@ describe("runEmbeddedAttempt sessions_spawn workspace inheritance", () => {
       includeSpawnSubagent: true,
       subscribeImpl: createSubscriptionMock,
     });
+    resetOptimizationFlags();
   });
 
   afterEach(async () => {
+    resetOptimizationFlags();
     await cleanupTempPaths(tempPaths);
   });
 
@@ -455,9 +531,11 @@ describe("runEmbeddedAttempt cache-ttl tracking after compaction", () => {
 
   beforeEach(() => {
     resetEmbeddedAttemptHarness();
+    resetOptimizationFlags();
   });
 
   afterEach(async () => {
+    resetOptimizationFlags();
     await cleanupTempPaths(tempPaths);
   });
 
@@ -543,13 +621,19 @@ describe("runEmbeddedAttempt context engine sessionKey forwarding", () => {
     hoisted.acquireSessionWriteLockMock.mockReset().mockResolvedValue({
       release: async () => {},
     });
+    hoisted.resolveBootstrapContextForRunMock.mockReset().mockResolvedValue({
+      bootstrapFiles: [],
+      contextFiles: [],
+    });
     hoisted.sessionManager.getLeafEntry.mockReset().mockReturnValue(null);
     hoisted.sessionManager.branch.mockReset();
     hoisted.sessionManager.resetLeaf.mockReset();
     hoisted.sessionManager.appendCustomEntry.mockReset();
+    resetOptimizationFlags();
   });
 
   afterEach(async () => {
+    resetOptimizationFlags();
     while (tempPaths.length > 0) {
       const target = tempPaths.pop();
       if (target) {
@@ -713,5 +797,269 @@ describe("runEmbeddedAttempt context engine sessionKey forwarding", () => {
         return params.sessionKey === sessionKey;
       }),
     ).toBe(true);
+  });
+});
+
+describe("runEmbeddedAttempt optimization integration behavior", () => {
+  const tempPaths: string[] = [];
+
+  beforeEach(() => {
+    resetEmbeddedAttemptHarness();
+    resetOptimizationFlags();
+  });
+
+  afterEach(async () => {
+    resetOptimizationFlags();
+    await cleanupTempPaths(tempPaths);
+  });
+
+  async function createAttemptDirs() {
+    const workspaceDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-opt-workspace-"));
+    const agentDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-opt-agent-"));
+    const sessionFile = path.join(workspaceDir, "session.jsonl");
+    tempPaths.push(workspaceDir, agentDir);
+    await fs.writeFile(sessionFile, "", "utf8");
+    return { workspaceDir, agentDir, sessionFile };
+  }
+
+  it("passes a resolved memory strategy into bootstrap loading for top-level sessions", async () => {
+    updateOptimizationFlags({
+      memoryOptimization: {
+        enabled: true,
+      },
+    });
+
+    const { workspaceDir, agentDir, sessionFile } = await createAttemptDirs();
+
+    hoisted.resolveBootstrapContextForRunMock.mockResolvedValue({
+      bootstrapFiles: [
+        {
+          name: "AGENTS.md",
+          path: path.join(workspaceDir, "AGENTS.md"),
+          kind: "bootstrap",
+          missing: false,
+          content: "repo instructions",
+        },
+        {
+          name: "MEMORY.md",
+          path: path.join(workspaceDir, "MEMORY.md"),
+          kind: "memory-primary",
+          missing: false,
+          content: "long-term memory",
+        },
+      ],
+      contextFiles: [
+        {
+          path: path.join(workspaceDir, "AGENTS.md"),
+          content: "repo instructions",
+        },
+        {
+          path: path.join(workspaceDir, "MEMORY.md"),
+          content: "long-term memory",
+        },
+      ],
+    });
+
+    hoisted.createAgentSessionMock.mockImplementation(async () => ({
+      session: createDefaultEmbeddedSession(),
+    }));
+
+    const result = await runEmbeddedAttempt({
+      sessionId: "embedded-session",
+      sessionKey: "agent:main",
+      sessionFile,
+      workspaceDir,
+      agentDir,
+      config: {},
+      prompt: "remember what we discussed earlier",
+      timeoutMs: 10_000,
+      runId: "run-memory-strategy",
+      provider: "openai",
+      modelId: "gpt-test",
+      model: testModel,
+      authStorage: {} as AuthStorage,
+      modelRegistry: {} as ModelRegistry,
+      thinkLevel: "off",
+      senderIsOwner: true,
+      disableMessageTool: true,
+    });
+
+    expect(result.promptError).toBeNull();
+    expect(hoisted.resolveBootstrapContextForRunMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        sessionKey: "agent:main",
+        memoryStrategy: expect.objectContaining({
+          mode: "full",
+          files: ["MEMORY.md", "memory/today.md", "memory/yesterday.md"],
+        }),
+      }),
+    );
+    expect(result.systemPromptReport?.injectedWorkspaceFiles.map((file) => file.name)).toEqual([
+      "AGENTS.md",
+      "MEMORY.md",
+    ]);
+    expect(result.memoryFilesLoaded).toEqual(["MEMORY.md"]);
+  });
+
+  it("installs a prompt caching wrapper that marks Anthropic payloads when enabled", async () => {
+    updateOptimizationFlags({
+      promptCaching: {
+        enabled: true,
+        rolloutPercentage: 100,
+      },
+    });
+
+    const { workspaceDir, agentDir, sessionFile } = await createAttemptDirs();
+    const payload = {
+      system: "You are a helpful assistant.",
+      tools: [
+        { name: "read", description: "Read file" },
+        { name: "write", description: "Write file" },
+      ],
+    };
+    const session = createDefaultEmbeddedSession();
+    hoisted.promptCachingState.payload = payload;
+
+    hoisted.createAgentSessionMock.mockImplementation(async () => ({ session }));
+
+    const result = await runEmbeddedAttempt({
+      sessionId: "embedded-session",
+      sessionKey: "agent:main",
+      sessionFile,
+      workspaceDir,
+      agentDir,
+      config: {},
+      prompt: "hello",
+      timeoutMs: 10_000,
+      runId: "run-prompt-caching",
+      provider: "anthropic",
+      modelId: "claude-sonnet-4-6",
+      model: anthropicPromptCachingModel,
+      authStorage: {} as AuthStorage,
+      modelRegistry: {} as ModelRegistry,
+      thinkLevel: "off",
+      senderIsOwner: true,
+      disableMessageTool: true,
+    });
+
+    expect(result.promptError).toBeNull();
+    expect(typeof session.agent.streamFn).toBe("function");
+
+    const context: Context = { messages: [] };
+    void session.agent.streamFn?.(anthropicPromptCachingModel, context, {});
+
+    expect(payload.system).toEqual([
+      {
+        type: "text",
+        text: "You are a helpful assistant.",
+        cache_control: { type: "ephemeral" },
+      },
+    ]);
+    expect(payload.tools).toEqual([
+      { name: "read", description: "Read file" },
+      {
+        name: "write",
+        description: "Write file",
+        cache_control: { type: "ephemeral" },
+      },
+    ]);
+    expect(hoisted.promptCachingState.options?.cacheRetention).toBe("short");
+  });
+
+  it("does not resolve a memory strategy for subagent sessions", async () => {
+    updateOptimizationFlags({
+      memoryOptimization: {
+        enabled: true,
+      },
+    });
+
+    const { workspaceDir, agentDir, sessionFile } = await createAttemptDirs();
+
+    hoisted.createAgentSessionMock.mockImplementation(async () => ({
+      session: createDefaultEmbeddedSession(),
+    }));
+
+    const result = await runEmbeddedAttempt({
+      sessionId: "embedded-session",
+      sessionKey: "agent:main:subagent:child",
+      sessionFile,
+      workspaceDir,
+      agentDir,
+      config: {},
+      prompt: "remember what we discussed earlier",
+      timeoutMs: 10_000,
+      runId: "run-subagent-memory-strategy",
+      provider: "openai",
+      modelId: "gpt-test",
+      model: testModel,
+      authStorage: {} as AuthStorage,
+      modelRegistry: {} as ModelRegistry,
+      thinkLevel: "off",
+      senderIsOwner: true,
+      disableMessageTool: true,
+    });
+
+    expect(result.promptError).toBeNull();
+    expect(hoisted.resolveBootstrapContextForRunMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        sessionKey: "agent:main:subagent:child",
+        memoryStrategy: undefined,
+      }),
+    );
+  });
+
+  it("does not mark Anthropic payloads for cron sessions", async () => {
+    updateOptimizationFlags({
+      promptCaching: {
+        enabled: true,
+        rolloutPercentage: 100,
+      },
+    });
+
+    const { workspaceDir, agentDir, sessionFile } = await createAttemptDirs();
+    const payload = {
+      system: "You are a helpful assistant.",
+      tools: [
+        { name: "read", description: "Read file" },
+        { name: "write", description: "Write file" },
+      ],
+    };
+    const session = createDefaultEmbeddedSession();
+    hoisted.promptCachingState.payload = payload;
+
+    hoisted.createAgentSessionMock.mockImplementation(async () => ({ session }));
+
+    const result = await runEmbeddedAttempt({
+      sessionId: "embedded-session",
+      sessionKey: "agent:main:cron:job-1",
+      sessionFile,
+      workspaceDir,
+      agentDir,
+      config: {},
+      prompt: "hello",
+      timeoutMs: 10_000,
+      runId: "run-cron-prompt-caching",
+      provider: "anthropic",
+      modelId: "claude-sonnet-4-6",
+      model: anthropicPromptCachingModel,
+      authStorage: {} as AuthStorage,
+      modelRegistry: {} as ModelRegistry,
+      thinkLevel: "off",
+      senderIsOwner: true,
+      disableMessageTool: true,
+    });
+
+    expect(result.promptError).toBeNull();
+    expect(typeof session.agent.streamFn).toBe("function");
+
+    const context: Context = { messages: [] };
+    void session.agent.streamFn?.(anthropicPromptCachingModel, context, {});
+
+    expect(payload.system).toBe("You are a helpful assistant.");
+    expect(payload.tools).toEqual([
+      { name: "read", description: "Read file" },
+      { name: "write", description: "Write file" },
+    ]);
+    expect(hoisted.promptCachingState.options?.cacheRetention).toBe("none");
   });
 });

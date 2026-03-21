@@ -1,15 +1,7 @@
 import "./run.overflow-compaction.mocks.shared.js";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-
-const runtimePluginMocks = vi.hoisted(() => ({
-  ensureRuntimePluginsLoaded: vi.fn(),
-}));
-
-vi.mock("../runtime-plugins.js", () => ({
-  ensureRuntimePluginsLoaded: runtimePluginMocks.ensureRuntimePluginsLoaded,
-}));
-
 import { runEmbeddedPiAgent } from "./run.js";
+import { mockedEnsureRuntimePluginsLoaded } from "./run.overflow-compaction.mocks.shared.js";
 import { runEmbeddedAttempt } from "./run/attempt.js";
 
 const mockedRunEmbeddedAttempt = vi.mocked(runEmbeddedAttempt);
@@ -39,7 +31,7 @@ describe("runEmbeddedPiAgent usage reporting", () => {
       runId: "run-plugin-bootstrap",
     });
 
-    expect(runtimePluginMocks.ensureRuntimePluginsLoaded).toHaveBeenCalledWith({
+    expect(mockedEnsureRuntimePluginsLoaded).toHaveBeenCalledWith({
       config: undefined,
       workspaceDir: "/tmp/workspace",
     });
@@ -156,5 +148,99 @@ describe("runEmbeddedPiAgent usage reporting", () => {
     // Check if total matches the last turn's total (200)
     // If the bug exists, it will likely be 350
     expect(usage?.total).toBe(200);
+  });
+
+  it("preserves injected memory files in agent meta", async () => {
+    mockedRunEmbeddedAttempt.mockResolvedValueOnce({
+      aborted: false,
+      promptError: null,
+      timedOut: false,
+      sessionIdUsed: "test-session",
+      assistantTexts: ["Response 1"],
+      promptMode: "full",
+      messageComplexity: "moderate",
+      memoryFilesLoaded: ["MEMORY.md", "memory/2026-03-21.md"],
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    } as any);
+
+    const result = await runEmbeddedPiAgent({
+      sessionId: "test-session",
+      sessionKey: "test-key",
+      sessionFile: "/tmp/session.json",
+      workspaceDir: "/tmp/workspace",
+      prompt: "hello",
+      timeoutMs: 30000,
+      runId: "run-memory-reporting",
+    });
+
+    expect(result.meta.agentMeta?.promptMode).toBe("full");
+    expect(result.meta.agentMeta?.messageComplexity).toBe("moderate");
+    expect(result.meta.agentMeta?.memoryFilesLoaded).toEqual(["MEMORY.md", "memory/2026-03-21.md"]);
+  });
+
+  it("preserves system prompt reports from embedded attempts", async () => {
+    const systemPromptReport = {
+      source: "run" as const,
+      generatedAt: 1_742_000_000_000,
+      sessionId: "test-session",
+      sessionKey: "test-key",
+      provider: "anthropic",
+      model: "claude",
+      workspaceDir: "/tmp/workspace",
+      systemPrompt: {
+        chars: 1234,
+        projectContextChars: 456,
+        nonProjectContextChars: 778,
+      },
+      injectedWorkspaceFiles: [
+        {
+          name: "AGENTS.md",
+          path: "/tmp/workspace/AGENTS.md",
+          missing: false,
+          rawChars: 10,
+          injectedChars: 10,
+          truncated: false,
+        },
+        {
+          name: "MEMORY.md",
+          path: "/tmp/workspace/MEMORY.md",
+          missing: false,
+          rawChars: 20,
+          injectedChars: 20,
+          truncated: false,
+        },
+      ],
+      skills: {
+        promptChars: 0,
+        entries: [],
+      },
+      tools: {
+        listChars: 0,
+        schemaChars: 0,
+        entries: [],
+      },
+    };
+
+    mockedRunEmbeddedAttempt.mockResolvedValueOnce({
+      aborted: false,
+      promptError: null,
+      timedOut: false,
+      sessionIdUsed: "test-session",
+      assistantTexts: ["Response 1"],
+      systemPromptReport,
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    } as any);
+
+    const result = await runEmbeddedPiAgent({
+      sessionId: "test-session",
+      sessionKey: "test-key",
+      sessionFile: "/tmp/session.json",
+      workspaceDir: "/tmp/workspace",
+      prompt: "hello",
+      timeoutMs: 30000,
+      runId: "run-system-prompt-report",
+    });
+
+    expect(result.meta.systemPromptReport).toEqual(systemPromptReport);
   });
 });
