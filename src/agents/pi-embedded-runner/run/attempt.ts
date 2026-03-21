@@ -1238,9 +1238,144 @@ export function resolvePromptModeForSession(sessionKey?: string): "minimal" | "f
   if (!sessionKey) {
     return "full";
   }
-  return isSubagentSessionKey(sessionKey) || isCronSessionKey(sessionKey) ? "minimal" : "full";
+  return shouldApplyTopLevelOptimizations(sessionKey) ? "full" : "minimal";
 }
 
+export function shouldApplyTopLevelOptimizations(sessionKey?: string): boolean {
+  return !isSubagentSessionKey(sessionKey) && !isCronSessionKey(sessionKey);
+}
+
+function extractOptimizationMessageText(content: unknown): string {
+  if (typeof content === "string") {
+    return content;
+  }
+  if (!Array.isArray(content)) {
+    return "";
+  }
+  return content
+    .flatMap((block) => {
+      if (!block || typeof block !== "object") {
+        return [];
+      }
+      const text = (block as { text?: unknown }).text;
+      return typeof text === "string" ? [text] : [];
+    })
+    .join("\n")
+    .trim();
+}
+
+function toOptimizationHistoryMessage(msg: AgentMessage):
+  | {
+      role: "user" | "assistant";
+      content: string;
+      toolCalls?: unknown[];
+    }
+  | undefined {
+  if (msg.role !== "user" && msg.role !== "assistant") {
+    return undefined;
+  }
+  const content = extractOptimizationMessageText((msg as { content?: unknown }).content);
+  const normalized: {
+    role: "user" | "assistant";
+    content: string;
+    toolCalls?: unknown[];
+  } = {
+    role: msg.role,
+    content,
+  };
+  if (msg.role === "assistant" && Array.isArray((msg as { content?: unknown }).content)) {
+    const toolCalls = ((msg as { content: unknown[] }).content ?? []).filter((block) => {
+      if (!block || typeof block !== "object") {
+        return false;
+      }
+      return (block as { type?: unknown }).type === "toolCall";
+    });
+    if (toolCalls.length > 0) {
+      normalized.toolCalls = toolCalls;
+    }
+  }
+  return normalized;
+}
+
+export function resolvePromptModeForAttempt(params: {
+  sessionKey?: string;
+  prompt: string;
+  messages: AgentMessage[];
+  smartPromptLoadingEnabled: boolean;
+  fallbackToFull: boolean;
+}): {
+  promptMode: "minimal" | "full";
+  messageComplexity?: "simple" | "moderate" | "complex";
+} {
+  const sessionPromptMode = resolvePromptModeForSession(params.sessionKey);
+  if (sessionPromptMode === "minimal" || !params.smartPromptLoadingEnabled) {
+    return { promptMode: sessionPromptMode };
+  }
+
+  try {
+    const conversationHistory = params.messages
+      .map((message) => toOptimizationHistoryMessage(message))
+      .filter((message): message is NonNullable<typeof message> => Boolean(message));
+    const detection = detectComplexityEnhanced(params.prompt, conversationHistory);
+    return {
+      promptMode: detection.complexity === "simple" ? "minimal" : "full",
+      messageComplexity: detection.complexity,
+    };
+  } catch (error) {
+    if (params.fallbackToFull) {
+      log.warn(`smart prompt loading failed, falling back to full prompt: ${String(error)}`);
+      return { promptMode: "full" };
+    }
+    throw error;
+  }
+}
+
+export function resolveInjectedMemoryFiles(params: {
+  bootstrapFiles: Array<{ name: string; path: string; kind?: string; missing: boolean }>;
+  contextFiles: EmbeddedContextFile[];
+}): string[] {
+  const injectedPaths = new Set(
+    params.contextFiles
+      .map((file) => (typeof file.path === "string" ? file.path.trim() : ""))
+      .filter(Boolean),
+  );
+
+  return params.bootstrapFiles
+    .filter(
+      (file) =>
+        !file.missing &&
+        (file.kind === "memory-primary" || file.kind === "memory-dated") &&
+        injectedPaths.has(file.path),
+    )
+    .map((file) => file.name);
+}
+
+function resolveMemoryStrategyForAttempt(params: {
+  sessionId: string;
+  sessionKey?: string;
+  prompt: string;
+  messages: AgentMessage[];
+  messageComplexity?: "simple" | "moderate" | "complex";
+  memoryOptimizationEnabled: boolean;
+}): ReturnType<typeof determineMemoryStrategy> | undefined {
+  if (
+    !shouldApplyTopLevelOptimizations(params.sessionKey) ||
+    !params.memoryOptimizationEnabled ||
+    !isFeatureEnabled("memoryOptimization", params.sessionId)
+  ) {
+    return undefined;
+  }
+
+  const conversationHistory: MemoryStrategyMessage[] = params.messages
+    .map((message) => toOptimizationHistoryMessage(message))
+    .filter((message): message is NonNullable<typeof message> => Boolean(message))
+    .map((message) => ({
+      role: message.role,
+      content: message.content,
+    }));
+
+  return determineMemoryStrategy(params.prompt, conversationHistory, params.messageComplexity);
+}
 export function resolveAttemptFsWorkspaceOnly(params: {
   config?: OpenClawConfig;
   sessionAgentId: string;
@@ -1841,6 +1976,124 @@ export async function runEmbeddedAttempt(
         throw new Error("Embedded agent session missing");
       }
       const activeSession = session;
+      const optimizationFlags = getOptimizationFlags();
+      const resolvedPromptMode = resolvePromptModeForAttempt({
+        sessionKey: params.sessionKey,
+        prompt: params.prompt,
+        messages: activeSession.messages,
+        smartPromptLoadingEnabled: optimizationFlags.smartPromptLoading.enabled,
+        fallbackToFull: optimizationFlags.smartPromptLoading.fallbackToFull,
+      });
+      promptMode = resolvedPromptMode.promptMode;
+      messageComplexity = resolvedPromptMode.messageComplexity;
+      const memoryStrategy = resolveMemoryStrategyForAttempt({
+        sessionId: params.sessionId,
+        sessionKey: params.sessionKey,
+        prompt: params.prompt,
+        messages: activeSession.messages,
+        messageComplexity,
+        memoryOptimizationEnabled: optimizationFlags.memoryOptimization.enabled,
+      });
+      const sessionLabel = params.sessionKey ?? params.sessionId;
+      const { bootstrapFiles: hookAdjustedBootstrapFiles, contextFiles } =
+        await resolveBootstrapContextForRun({
+          workspaceDir: effectiveWorkspace,
+          config: params.config,
+          sessionKey: params.sessionKey,
+          sessionId: params.sessionId,
+          warn: makeBootstrapWarn({ sessionLabel, warn: (message) => log.warn(message) }),
+          contextMode: params.bootstrapContextMode,
+          runKind: params.bootstrapContextRunKind,
+          memoryStrategy,
+        });
+      const bootstrapMaxChars = resolveBootstrapMaxChars(params.config);
+      const bootstrapTotalMaxChars = resolveBootstrapTotalMaxChars(params.config);
+      const bootstrapAnalysis = analyzeBootstrapBudget({
+        files: buildBootstrapInjectionStats({
+          bootstrapFiles: hookAdjustedBootstrapFiles,
+          injectedFiles: contextFiles,
+        }),
+        bootstrapMaxChars,
+        bootstrapTotalMaxChars,
+      });
+      const bootstrapPromptWarningMode = resolveBootstrapPromptTruncationWarningMode(params.config);
+      const bootstrapPromptWarning = buildBootstrapPromptWarning({
+        analysis: bootstrapAnalysis,
+        mode: bootstrapPromptWarningMode,
+        seenSignatures: params.bootstrapPromptWarningSignaturesSeen,
+        previousSignature: params.bootstrapPromptWarningSignature,
+      });
+      memoryFilesLoaded = resolveInjectedMemoryFiles({
+        bootstrapFiles: hookAdjustedBootstrapFiles,
+        contextFiles,
+      });
+      const workspaceNotes = hookAdjustedBootstrapFiles.some(
+        (file) => file.name === DEFAULT_BOOTSTRAP_FILENAME && !file.missing,
+      )
+        ? ["Reminder: commit your changes in this workspace after edits."]
+        : undefined;
+      const appendPrompt = buildEmbeddedSystemPrompt({
+        workspaceDir: effectiveWorkspace,
+        defaultThinkLevel: params.thinkLevel,
+        reasoningLevel: params.reasoningLevel ?? "off",
+        extraSystemPrompt: params.extraSystemPrompt,
+        ownerNumbers: params.ownerNumbers,
+        ownerDisplay: ownerDisplay.ownerDisplay,
+        ownerDisplaySecret: ownerDisplay.ownerDisplaySecret,
+        reasoningTagHint,
+        heartbeatPrompt: isDefaultAgent
+          ? resolveHeartbeatPrompt(params.config?.agents?.defaults?.heartbeat?.prompt)
+          : undefined,
+        skillsPrompt,
+        docsPath: docsPath ?? undefined,
+        ttsHint,
+        workspaceNotes,
+        reactionGuidance,
+        promptMode,
+        acpEnabled: params.config?.acp?.enabled !== false,
+        runtimeInfo,
+        messageToolHints,
+        sandboxInfo,
+        tools,
+        modelAliasLines: buildModelAliasLines(params.config),
+        userTimezone,
+        userTime,
+        userTimeFormat,
+        contextFiles,
+        bootstrapTruncationWarningLines: bootstrapPromptWarning.lines,
+        memoryCitationsMode: params.config?.memory?.citations,
+      });
+      systemPromptReport = buildSystemPromptReport({
+        source: "run",
+        generatedAt: Date.now(),
+        sessionId: params.sessionId,
+        sessionKey: params.sessionKey,
+        provider: params.provider,
+        model: params.modelId,
+        workspaceDir: effectiveWorkspace,
+        bootstrapMaxChars,
+        bootstrapTotalMaxChars,
+        bootstrapTruncation: buildBootstrapTruncationReportMeta({
+          analysis: bootstrapAnalysis,
+          warningMode: bootstrapPromptWarningMode,
+          warning: bootstrapPromptWarning,
+        }),
+        sandbox: (() => {
+          const runtime = resolveSandboxRuntimeStatus({
+            cfg: params.config,
+            sessionKey: sandboxSessionKey,
+          });
+          return { mode: runtime.mode, sandboxed: runtime.sandboxed };
+        })(),
+        systemPrompt: appendPrompt,
+        bootstrapFiles: hookAdjustedBootstrapFiles,
+        injectedFiles: contextFiles,
+        skillsPrompt,
+        tools,
+      });
+      const systemPromptOverride = createSystemPromptOverride(appendPrompt);
+      systemPromptText = systemPromptOverride();
+      applySystemPromptOverrideToSession(session, systemPromptText);
       abortSessionForYield = () => {
         yieldAbortSettled = Promise.resolve(activeSession.abort());
       };
@@ -1939,6 +2192,17 @@ export async function runEmbeddedAttempt(
         params.thinkLevel,
         sessionAgentId,
       );
+<<<<<<< HEAD
+=======
+      const promptCachingEnabled =
+        shouldApplyTopLevelOptimizations(params.sessionKey) &&
+        optimizationFlags.promptCaching.enabled &&
+        isFeatureEnabled("promptCaching", params.sessionId);
+      activeSession.agent.streamFn = createAnthropicPromptCachingWrapper(
+        activeSession.agent.streamFn,
+        promptCachingEnabled,
+      );
+>>>>>>> a68e50112 (Agents: expand optimization regressions and evaluation)
 
       if (cacheTrace) {
         cacheTrace.recordStage("session:loaded", {

@@ -1679,6 +1679,221 @@ describe("runReplyAgent fallback reasoning tags", () => {
   });
 });
 
+describe("runReplyAgent optimization usage metrics", () => {
+  function createRun(
+    config: Record<string, unknown>,
+    params?: { storePath?: string; sessionKey?: string },
+  ) {
+    const typing = createMockTypingController();
+    const sessionCtx = {
+      Provider: "telegram",
+      OriginatingTo: "chat",
+      AccountId: "primary",
+      MessageSid: "msg-123",
+      Surface: "telegram",
+    } as unknown as TemplateContext;
+    const resolvedQueue = { mode: "interrupt" } as unknown as QueueSettings;
+    const followupRun = {
+      prompt: "帮我解释这个错误",
+      summaryLine: "hello",
+      enqueuedAt: Date.now(),
+      run: {
+        sessionId: "session",
+        sessionKey: params?.sessionKey ?? "main",
+        messageProvider: "telegram",
+        sessionFile: "/tmp/session.jsonl",
+        workspaceDir: "/tmp",
+        config,
+        skillsSnapshot: {},
+        provider: "anthropic",
+        model: "claude",
+        thinkLevel: "low",
+        verboseLevel: "off",
+        elevatedLevel: "off",
+        bashElevated: {
+          enabled: false,
+          allowed: false,
+          defaultLevel: "off",
+        },
+        timeoutMs: 1_000,
+        blockReplyBreak: "message_end",
+      },
+    } as unknown as FollowupRun;
+
+    return runReplyAgent({
+      commandBody: "帮我解释这个错误",
+      followupRun,
+      queueKey: "main",
+      resolvedQueue,
+      shouldSteer: false,
+      shouldFollowup: false,
+      isActive: false,
+      isStreaming: false,
+      storePath: params?.storePath,
+      sessionKey: params?.sessionKey ?? "main",
+      typing,
+      sessionCtx,
+      defaultModel: "anthropic/claude-opus-4-5",
+      resolvedVerboseLevel: "off",
+      isNewSession: false,
+      blockStreamingEnabled: false,
+      resolvedBlockStreamingBreak: "message_end",
+      shouldInjectGroupIntro: false,
+      typingMode: "instant",
+    });
+  }
+
+  it("tracks optimization usage metrics when diagnostics are enabled", async () => {
+    runEmbeddedPiAgentMock.mockResolvedValueOnce({
+      payloads: [{ text: "ok" }],
+      meta: {
+        agentMeta: {
+          provider: "anthropic",
+          model: "claude",
+          promptTokens: 321,
+          promptMode: "full",
+          messageComplexity: "moderate",
+          memoryFilesLoaded: ["MEMORY.md", "memory/2026-03-21.md"],
+          usage: { input: 200, output: 50, cacheRead: 20, cacheWrite: 10, total: 280 },
+        },
+      },
+    });
+
+    await createRun({ diagnostics: { enabled: true } });
+
+    expect(trackTokenUsageMock).toHaveBeenCalledTimes(1);
+    expect(trackTokenUsageMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        sessionId: "session",
+        messageId: "msg-123",
+        completionTokens: 50,
+        cacheReadTokens: 20,
+        cacheCreationTokens: 10,
+        messageComplexity: "moderate",
+        promptMode: "full",
+        memoryFilesLoaded: ["MEMORY.md", "memory/2026-03-21.md"],
+        estimatedCost: expect.any(Number),
+        promptTokens: {
+          systemPrompt: 0,
+          memory: 0,
+          history: 0,
+          tools: 0,
+          userMessage: 0,
+          other: 321,
+        },
+      }),
+    );
+  });
+
+  it("keeps persisted system prompt reports aligned with tracked memory files", async () => {
+    const storePath = path.join(
+      await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-session-store-")),
+      "sessions.json",
+    );
+    const sessionKey = "main";
+    await saveSessionStore(storePath, {
+      [sessionKey]: { sessionId: "session", updatedAt: Date.now() },
+    });
+
+    const systemPromptReport = {
+      source: "run" as const,
+      generatedAt: 1_742_000_000_000,
+      sessionId: "session",
+      sessionKey,
+      provider: "anthropic",
+      model: "claude",
+      workspaceDir: "/tmp",
+      systemPrompt: {
+        chars: 321,
+        projectContextChars: 120,
+        nonProjectContextChars: 201,
+      },
+      injectedWorkspaceFiles: [
+        {
+          name: "AGENTS.md",
+          path: "/tmp/AGENTS.md",
+          missing: false,
+          rawChars: 10,
+          injectedChars: 10,
+          truncated: false,
+        },
+        {
+          name: "MEMORY.md",
+          path: "/tmp/MEMORY.md",
+          missing: false,
+          rawChars: 20,
+          injectedChars: 20,
+          truncated: false,
+        },
+        {
+          name: "memory/2026-03-21.md",
+          path: "/tmp/memory/2026-03-21.md",
+          missing: false,
+          rawChars: 30,
+          injectedChars: 30,
+          truncated: false,
+        },
+      ],
+      skills: {
+        promptChars: 0,
+        entries: [],
+      },
+      tools: {
+        listChars: 0,
+        schemaChars: 0,
+        entries: [],
+      },
+    };
+
+    runEmbeddedPiAgentMock.mockResolvedValueOnce({
+      payloads: [{ text: "ok" }],
+      meta: {
+        systemPromptReport,
+        agentMeta: {
+          provider: "anthropic",
+          model: "claude",
+          promptTokens: 321,
+          promptMode: "full",
+          messageComplexity: "moderate",
+          memoryFilesLoaded: ["MEMORY.md", "memory/2026-03-21.md"],
+          usage: { input: 200, output: 50, cacheRead: 20, cacheWrite: 10, total: 280 },
+        },
+      },
+    });
+
+    await createRun({ diagnostics: { enabled: true } }, { storePath, sessionKey });
+
+    expect(trackTokenUsageMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        memoryFilesLoaded: ["MEMORY.md", "memory/2026-03-21.md"],
+      }),
+    );
+    const store = loadSessionStore(storePath, { skipCache: true });
+    expect(store[sessionKey]?.systemPromptReport).toEqual(systemPromptReport);
+    const persistedMemoryFiles =
+      store[sessionKey]?.systemPromptReport?.injectedWorkspaceFiles
+        .map((file) => file.name)
+        .filter((name) => name === "MEMORY.md" || name.startsWith("memory/")) ?? [];
+    expect(persistedMemoryFiles).toEqual(["MEMORY.md", "memory/2026-03-21.md"]);
+  });
+
+  it("does not track optimization usage metrics when diagnostics are disabled", async () => {
+    runEmbeddedPiAgentMock.mockResolvedValueOnce({
+      payloads: [{ text: "ok" }],
+      meta: {
+        agentMeta: {
+          provider: "anthropic",
+          model: "claude",
+          usage: { input: 200, output: 50 },
+        },
+      },
+    });
+
+    await createRun({});
+
+    expect(trackTokenUsageMock).not.toHaveBeenCalled();
+  });
+});
 describe("runReplyAgent response usage footer", () => {
   function createRun(params: { responseUsage: "tokens" | "full"; sessionKey: string }) {
     const typing = createMockTypingController();
