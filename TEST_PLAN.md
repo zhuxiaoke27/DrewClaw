@@ -204,3 +204,52 @@ All 6 optimization modules have unit tests. Total: ~80 test cases.
 - **Dynamic load**: `memoryOptimization.allowDynamicLoad = true` lets the AI request more memory if needed
 - **Rollout cache**: Session-consistent rollout decisions via `rolloutCache` (no session-to-session flapping)
 - **Clamp**: `rolloutPercentage` is clamped to [0, 100] to prevent misconfiguration
+
+---
+
+## Part 3: 2026-03-21 Real-World Validation Notes
+
+### Environment Notes
+
+- Validation was run against the local development gateway started with `pnpm dev gateway run --allow-unconfigured --force`
+- The test reused the default local state directory `~/.openclaw`
+- Because the default state/workspace was reused, existing `MEMORY.md` content from prior OpenClaw usage remained visible during DrewClaw testing
+
+### What Was Validated
+
+- Dashboard authentication works once the tokenized dashboard URL is used
+- Production optimization wiring is active in a real browser-driven session
+- `MEMORY.md` is injected in production
+- Prompt caching produces real cache reads in the same session
+- No bootstrap truncation was observed in the tested session
+
+### Observed Session Summary
+
+- Session key: `agent:main:main`
+- Session date: `2026-03-21`
+- Model: `cherry-4c884bb1-44bf-462a-95f6-b17dac005798/claude-sonnet-4-5-20250929-thinking`
+- Message counts: `33 total / 4 user / 29 assistant`
+- Tool calls: `25`
+- Total usage tokens: `54,345`
+- Input tokens: `1,759`
+- Output tokens: `9,504`
+- Cache read tokens: `487,851`
+- Cache write tokens: `0`
+- Latest context snapshot in session store: `5,720 total / 5,720 cacheRead / 4,090 output`
+- System prompt chars: `29,419`
+- Project context chars: `11,856`
+- Non-project context chars: `17,563`
+- Memory files loaded: `MEMORY.md`
+
+### Interpretation
+
+- Prompt caching is confirmed to be working in a real session, with a very high cache-read share during repeated turns in the same conversation
+- Memory bootstrap is confirmed to be active in production
+- The tested session stayed below bootstrap truncation thresholds
+- Current conclusions are still based on a single session, so the data is useful for confirming behavior but not yet for broad performance comparisons
+
+### Next Recommended Validation
+
+- Run several additional sessions instead of repeatedly testing only `agent:main:main`
+- Include at least one simple session, one complex session, and one memory-heavy session
+- Run one isolated-profile test (`--profile` or `OPENCLAW_STATE_DIR`) to avoid contamination from existing OpenClaw memory/state
