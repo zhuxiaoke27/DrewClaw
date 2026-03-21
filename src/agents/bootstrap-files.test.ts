@@ -81,6 +81,48 @@ describe("resolveBootstrapFilesForRun", () => {
     expect(warnings).toHaveLength(3);
     expect(warnings[0]).toContain('missing or invalid "path" field');
   });
+
+  it("replaces primary memory bootstrap with strategy-selected dated files", async () => {
+    const workspaceDir = await makeTempWorkspace("openclaw-bootstrap-");
+    await fs.writeFile(path.join(workspaceDir, "MEMORY.md"), "long-term", "utf8");
+    await fs.mkdir(path.join(workspaceDir, "memory"), { recursive: true });
+    await fs.writeFile(path.join(workspaceDir, "memory", "2026-03-21.md"), "today", "utf8");
+    await fs.writeFile(path.join(workspaceDir, "memory", "2026-03-20.md"), "yesterday", "utf8");
+
+    const files = await resolveBootstrapFilesForRun({
+      workspaceDir,
+      memoryStrategy: {
+        mode: "minimal",
+        files: ["memory/today.md"],
+        allowDynamicLoad: true,
+        reason: "test",
+      },
+    });
+
+    expect(files.some((file) => file.name === "MEMORY.md")).toBe(false);
+    expect(files.some((file) => file.name === "memory/2026-03-21.md")).toBe(true);
+  });
+
+  it("keeps strategy-selected memory files out of subagent bootstrap context", async () => {
+    const workspaceDir = await makeTempWorkspace("openclaw-bootstrap-");
+    await fs.writeFile(path.join(workspaceDir, "MEMORY.md"), "long-term", "utf8");
+    await fs.mkdir(path.join(workspaceDir, "memory"), { recursive: true });
+    await fs.writeFile(path.join(workspaceDir, "memory", "2026-03-21.md"), "today", "utf8");
+
+    const files = await resolveBootstrapFilesForRun({
+      workspaceDir,
+      sessionKey: "agent:default:subagent:task-1",
+      memoryStrategy: {
+        mode: "full",
+        files: ["MEMORY.md", "memory/today.md"],
+        allowDynamicLoad: false,
+        reason: "test",
+      },
+    });
+
+    expect(files.some((file) => file.name === "MEMORY.md")).toBe(false);
+    expect(files.some((file) => file.name.startsWith("memory/"))).toBe(false);
+  });
 });
 
 describe("resolveBootstrapContextForRun", () => {

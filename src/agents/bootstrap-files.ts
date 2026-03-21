@@ -1,6 +1,7 @@
 import type { OpenClawConfig } from "../config/config.js";
 import { getOrLoadBootstrapFiles } from "./bootstrap-cache.js";
 import { applyBootstrapHookOverrides } from "./bootstrap-hooks.js";
+import { resolveMemoryBootstrapSelection, type MemoryLoadStrategy } from "./memory-strategy.js";
 import type { EmbeddedContextFile } from "./pi-embedded-helpers.js";
 import {
   buildBootstrapContextFiles,
@@ -9,12 +10,50 @@ import {
 } from "./pi-embedded-helpers.js";
 import {
   filterBootstrapFilesForSession,
+  loadWorkspaceDatedMemoryBootstrapFiles,
+  listWorkspaceDatedMemoryFiles,
   loadWorkspaceBootstrapFiles,
   type WorkspaceBootstrapFile,
 } from "./workspace.js";
 
 export type BootstrapContextMode = "full" | "lightweight";
 export type BootstrapContextRunKind = "default" | "heartbeat" | "cron";
+
+function isPrimaryMemoryBootstrapFile(file: WorkspaceBootstrapFile): boolean {
+  return file.kind === "memory-primary" || file.name === "MEMORY.md" || file.name === "memory.md";
+}
+
+async function applyMemoryStrategyToBootstrapFiles(params: {
+  workspaceDir: string;
+  files: WorkspaceBootstrapFile[];
+  memoryStrategy?: MemoryLoadStrategy;
+}): Promise<WorkspaceBootstrapFile[]> {
+  if (!params.memoryStrategy) {
+    return params.files;
+  }
+
+  const primaryMemoryFile = params.files.find((file) => isPrimaryMemoryBootstrapFile(file));
+  const baseFiles = params.files.filter((file) => !isPrimaryMemoryBootstrapFile(file));
+  const availableDatedFiles = await listWorkspaceDatedMemoryFiles(params.workspaceDir);
+  const selection = resolveMemoryBootstrapSelection({
+    strategy: params.memoryStrategy,
+    primaryMemoryFile: primaryMemoryFile?.name,
+    availableDatedFiles,
+  });
+  const selectedFiles: WorkspaceBootstrapFile[] = [];
+
+  if (primaryMemoryFile && selection.files.includes(primaryMemoryFile.name)) {
+    selectedFiles.push(primaryMemoryFile);
+  }
+
+  const selectedDatedRelPaths = selection.files.filter((file) => file !== primaryMemoryFile?.name);
+  const datedFiles = await loadWorkspaceDatedMemoryBootstrapFiles(
+    params.workspaceDir,
+    selectedDatedRelPaths,
+  );
+
+  return [...baseFiles, ...selectedFiles, ...datedFiles];
+}
 
 export function makeBootstrapWarn(params: {
   sessionLabel: string;
@@ -70,6 +109,7 @@ export async function resolveBootstrapFilesForRun(params: {
   warn?: (message: string) => void;
   contextMode?: BootstrapContextMode;
   runKind?: BootstrapContextRunKind;
+  memoryStrategy?: MemoryLoadStrategy;
 }): Promise<WorkspaceBootstrapFile[]> {
   const sessionKey = params.sessionKey ?? params.sessionId;
   const rawFiles = params.sessionKey
@@ -78,8 +118,13 @@ export async function resolveBootstrapFilesForRun(params: {
         sessionKey: params.sessionKey,
       })
     : await loadWorkspaceBootstrapFiles(params.workspaceDir);
+  const memoryAdjustedFiles = await applyMemoryStrategyToBootstrapFiles({
+    workspaceDir: params.workspaceDir,
+    files: rawFiles,
+    memoryStrategy: params.memoryStrategy,
+  });
   const bootstrapFiles = applyContextModeFilter({
-    files: filterBootstrapFilesForSession(rawFiles, sessionKey),
+    files: filterBootstrapFilesForSession(memoryAdjustedFiles, sessionKey),
     contextMode: params.contextMode,
     runKind: params.runKind,
   });
@@ -104,6 +149,7 @@ export async function resolveBootstrapContextForRun(params: {
   warn?: (message: string) => void;
   contextMode?: BootstrapContextMode;
   runKind?: BootstrapContextRunKind;
+  memoryStrategy?: MemoryLoadStrategy;
 }): Promise<{
   bootstrapFiles: WorkspaceBootstrapFile[];
   contextFiles: EmbeddedContextFile[];

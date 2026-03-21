@@ -5,8 +5,9 @@
 import { describe, it, expect } from "vitest";
 import {
   determineMemoryStrategy,
-  resolveMemoryFiles,
   estimateMemoryTokensSaved,
+  resolveMemoryBootstrapSelection,
+  resolveMemoryFiles,
 } from "./memory-strategy.js";
 
 describe("memory-strategy", () => {
@@ -125,6 +126,60 @@ describe("memory-strategy", () => {
     it("returns minimal for moderate conversations", () => {
       const result = determineMemoryStrategy("这个怎么用？", [], "moderate");
       expect(result.mode).toBe("minimal");
+    });
+  });
+
+  describe("resolveMemoryBootstrapSelection", () => {
+    it("maps placeholders to the real primary and dated memory files", () => {
+      const strategy = {
+        mode: "full" as const,
+        files: ["MEMORY.md", "memory/today.md", "memory/yesterday.md"],
+        allowDynamicLoad: false,
+        reason: "test",
+      };
+
+      const result = resolveMemoryBootstrapSelection({
+        strategy,
+        primaryMemoryFile: "MEMORY.md",
+        availableDatedFiles: ["memory/2026-03-21.md", "memory/2026-03-20.md"],
+        now: new Date("2026-03-21T10:00:00Z"),
+      });
+
+      expect(result.files).toEqual(["MEMORY.md", "memory/2026-03-21.md", "memory/2026-03-20.md"]);
+    });
+
+    it("falls back to the newest dated memory files when today and yesterday are missing", () => {
+      const strategy = {
+        mode: "minimal" as const,
+        files: ["memory/today.md"],
+        allowDynamicLoad: true,
+        reason: "test",
+      };
+
+      const result = resolveMemoryBootstrapSelection({
+        strategy,
+        availableDatedFiles: ["memory/2026-03-18.md", "memory/2026-03-17.md"],
+        now: new Date("2026-03-21T10:00:00Z"),
+      });
+
+      expect(result.files).toEqual(["memory/2026-03-18.md"]);
+    });
+
+    it("skips primary memory when the workspace does not have one", () => {
+      const strategy = {
+        mode: "full" as const,
+        files: ["MEMORY.md", "memory/today.md"],
+        allowDynamicLoad: false,
+        reason: "test",
+      };
+
+      const result = resolveMemoryBootstrapSelection({
+        strategy,
+        availableDatedFiles: ["memory/2026-03-21.md"],
+        now: new Date("2026-03-21T10:00:00Z"),
+      });
+
+      expect(result.files).toEqual(["memory/2026-03-21.md"]);
     });
   });
 });

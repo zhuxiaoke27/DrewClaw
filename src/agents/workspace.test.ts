@@ -13,6 +13,8 @@ import {
   DEFAULT_USER_FILENAME,
   ensureAgentWorkspace,
   filterBootstrapFilesForSession,
+  listWorkspaceDatedMemoryFiles,
+  loadWorkspaceDatedMemoryBootstrapFiles,
   loadWorkspaceBootstrapFiles,
   resolveDefaultAgentWorkspaceDir,
   type WorkspaceBootstrapFile,
@@ -189,6 +191,30 @@ describe("loadWorkspaceBootstrapFiles", () => {
 
     const files = await loadWorkspaceBootstrapFiles(tempDir);
     expect(getMemoryEntries(files)).toHaveLength(0);
+  });
+
+  it("lists dated memory files in newest-first order", async () => {
+    const tempDir = await makeTempWorkspace("openclaw-workspace-");
+    await fs.mkdir(path.join(tempDir, "memory"), { recursive: true });
+    await fs.writeFile(path.join(tempDir, "memory", "2026-03-20.md"), "yesterday", "utf8");
+    await fs.writeFile(path.join(tempDir, "memory", "2026-03-21.md"), "today", "utf8");
+
+    const files = await listWorkspaceDatedMemoryFiles(tempDir);
+
+    expect(files).toEqual(["memory/2026-03-21.md", "memory/2026-03-20.md"]);
+  });
+
+  it("loads dated memory bootstrap files with relative names", async () => {
+    const tempDir = await makeTempWorkspace("openclaw-workspace-");
+    await fs.mkdir(path.join(tempDir, "memory"), { recursive: true });
+    await fs.writeFile(path.join(tempDir, "memory", "2026-03-21.md"), "today", "utf8");
+
+    const files = await loadWorkspaceDatedMemoryBootstrapFiles(tempDir, ["memory/2026-03-21.md"]);
+
+    expect(files).toHaveLength(1);
+    expect(files[0]?.name).toBe("memory/2026-03-21.md");
+    expect(files[0]?.kind).toBe("memory-dated");
+    expect(files[0]?.content).toBe("today");
   });
 
   it("treats hardlinked bootstrap aliases as missing", async () => {

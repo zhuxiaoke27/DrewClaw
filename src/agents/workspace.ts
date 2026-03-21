@@ -31,6 +31,7 @@ export const DEFAULT_HEARTBEAT_FILENAME = "HEARTBEAT.md";
 export const DEFAULT_BOOTSTRAP_FILENAME = "BOOTSTRAP.md";
 export const DEFAULT_MEMORY_FILENAME = "MEMORY.md";
 export const DEFAULT_MEMORY_ALT_FILENAME = "memory.md";
+const MEMORY_BOOTSTRAP_GLOB = "memory/**/*.md";
 const WORKSPACE_STATE_DIRNAME = ".openclaw";
 const WORKSPACE_STATE_FILENAME = "workspace-state.json";
 const WORKSPACE_STATE_VERSION = 1;
@@ -129,22 +130,16 @@ async function loadTemplate(name: string): Promise<string> {
   }
 }
 
-export type WorkspaceBootstrapFileName =
-  | typeof DEFAULT_AGENTS_FILENAME
-  | typeof DEFAULT_SOUL_FILENAME
-  | typeof DEFAULT_TOOLS_FILENAME
-  | typeof DEFAULT_IDENTITY_FILENAME
-  | typeof DEFAULT_USER_FILENAME
-  | typeof DEFAULT_HEARTBEAT_FILENAME
-  | typeof DEFAULT_BOOTSTRAP_FILENAME
-  | typeof DEFAULT_MEMORY_FILENAME
-  | typeof DEFAULT_MEMORY_ALT_FILENAME;
+export type WorkspaceBootstrapFileName = string;
+
+export type WorkspaceBootstrapFileKind = "bootstrap" | "memory-primary" | "memory-dated";
 
 export type WorkspaceBootstrapFile = {
   name: WorkspaceBootstrapFileName;
   path: string;
   content?: string;
   missing: boolean;
+  kind?: WorkspaceBootstrapFileKind;
 };
 
 export type ExtraBootstrapLoadDiagnosticCode =
@@ -458,9 +453,11 @@ export async function ensureAgentWorkspace(params?: {
   };
 }
 
-async function resolveMemoryBootstrapEntry(
-  resolvedDir: string,
-): Promise<{ name: WorkspaceBootstrapFileName; filePath: string } | null> {
+async function resolveMemoryBootstrapEntry(resolvedDir: string): Promise<{
+  name: WorkspaceBootstrapFileName;
+  filePath: string;
+  kind: WorkspaceBootstrapFileKind;
+} | null> {
   // Prefer MEMORY.md; fall back to memory.md only when absent.
   // Checking both and deduplicating via realpath is unreliable on case-insensitive
   // file systems mounted in Docker (e.g. macOS volumes), where both names pass
@@ -470,12 +467,103 @@ async function resolveMemoryBootstrapEntry(
     const filePath = path.join(resolvedDir, name);
     try {
       await fs.access(filePath);
-      return { name, filePath };
+      return { name, filePath, kind: "memory-primary" };
     } catch {
       // try next candidate
     }
   }
   return null;
+}
+
+function normalizeWorkspaceRelativePath(relPath: string): string {
+  return relPath.replace(/\\/g, "/").replace(/^\.\/+/, "");
+}
+
+function isMemoryMarkdownRelativePath(relPath: string): boolean {
+  const normalized = normalizeWorkspaceRelativePath(relPath);
+  return normalized.startsWith("memory/") && normalized.toLowerCase().endsWith(".md");
+}
+
+function parseMemoryDateStamp(relPath: string): number | null {
+  const normalized = normalizeWorkspaceRelativePath(relPath);
+  const match = normalized.match(/\/(\d{4})-(\d{2})-(\d{2})\.md$/);
+  if (!match) {
+    return null;
+  }
+  const [year, month, day] = match.slice(1).map((value) => Number.parseInt(value, 10));
+  if (!Number.isFinite(year) || !Number.isFinite(month) || !Number.isFinite(day)) {
+    return null;
+  }
+  return Date.UTC(year, month - 1, day);
+}
+
+function compareMemoryBootstrapPaths(a: string, b: string): number {
+  const aStamp = parseMemoryDateStamp(a);
+  const bStamp = parseMemoryDateStamp(b);
+  if (aStamp !== null && bStamp !== null && aStamp !== bStamp) {
+    return bStamp - aStamp;
+  }
+  if (aStamp !== null && bStamp === null) {
+    return -1;
+  }
+  if (aStamp === null && bStamp !== null) {
+    return 1;
+  }
+  return a.localeCompare(b);
+}
+
+export async function listWorkspaceDatedMemoryFiles(dir: string): Promise<string[]> {
+  const resolvedDir = resolveUserPath(dir);
+  const relPaths = new Set<string>();
+  try {
+    const matches = fs.glob(MEMORY_BOOTSTRAP_GLOB, { cwd: resolvedDir });
+    for await (const match of matches) {
+      const normalized = normalizeWorkspaceRelativePath(match);
+      if (isMemoryMarkdownRelativePath(normalized)) {
+        relPaths.add(normalized);
+      }
+    }
+  } catch {
+    return [];
+  }
+  return [...relPaths].toSorted(compareMemoryBootstrapPaths);
+}
+
+export async function loadWorkspaceDatedMemoryBootstrapFiles(
+  dir: string,
+  relPaths: string[],
+): Promise<WorkspaceBootstrapFile[]> {
+  if (!relPaths.length) {
+    return [];
+  }
+  const resolvedDir = resolveUserPath(dir);
+  const normalizedRelPaths = Array.from(
+    new Set(
+      relPaths
+        .map((relPath) => normalizeWorkspaceRelativePath(relPath.trim()))
+        .filter((relPath) => isMemoryMarkdownRelativePath(relPath)),
+    ),
+  );
+
+  const result: WorkspaceBootstrapFile[] = [];
+  for (const relPath of normalizedRelPaths) {
+    const filePath = path.resolve(resolvedDir, relPath);
+    const loaded = await readWorkspaceFileWithGuards({
+      filePath,
+      workspaceDir: resolvedDir,
+    });
+    if (!loaded.ok) {
+      continue;
+    }
+    result.push({
+      name: relPath,
+      path: filePath,
+      content: loaded.content,
+      missing: false,
+      kind: "memory-dated",
+    });
+  }
+  return result;
 }
 
 export async function loadWorkspaceBootstrapFiles(dir: string): Promise<WorkspaceBootstrapFile[]> {
@@ -532,9 +620,21 @@ export async function loadWorkspaceBootstrapFiles(dir: string): Promise<Workspac
         path: entry.filePath,
         content: loaded.content,
         missing: false,
+        kind:
+          entry.name === DEFAULT_MEMORY_FILENAME || entry.name === DEFAULT_MEMORY_ALT_FILENAME
+            ? "memory-primary"
+            : "bootstrap",
       });
     } else {
-      result.push({ name: entry.name, path: entry.filePath, missing: true });
+      result.push({
+        name: entry.name,
+        path: entry.filePath,
+        missing: true,
+        kind:
+          entry.name === DEFAULT_MEMORY_FILENAME || entry.name === DEFAULT_MEMORY_ALT_FILENAME
+            ? "memory-primary"
+            : "bootstrap",
+      });
     }
   }
   return result;
@@ -616,10 +716,11 @@ export async function loadExtraBootstrapFilesWithDiagnostics(
     });
     if (loaded.ok) {
       files.push({
-        name: baseName as WorkspaceBootstrapFileName,
+        name: baseName,
         path: filePath,
         content: loaded.content,
         missing: false,
+        kind: "bootstrap",
       });
       continue;
     }

@@ -1520,6 +1520,9 @@ export async function runEmbeddedPiAgent(
             usage,
             lastCallUsage: lastCallUsage ?? undefined,
             promptTokens,
+            promptMode: attempt.promptMode,
+            messageComplexity: attempt.messageComplexity,
+            memoryFilesLoaded: attempt.memoryFilesLoaded,
             compactionCount: autoCompactionCount > 0 ? autoCompactionCount : undefined,
           };
 

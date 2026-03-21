@@ -1,3 +1,4 @@
+import type { AgentMessage } from "@mariozechner/pi-agent-core";
 import { describe, expect, it, vi } from "vitest";
 import type { OpenClawConfig } from "../../../config/config.js";
 import { resolveOllamaBaseUrlForRun } from "../../ollama-stream.js";
@@ -6,9 +7,11 @@ import {
   composeSystemPromptWithHookContext,
   isOllamaCompatProvider,
   prependSystemPromptAddition,
+  resolveInjectedMemoryFiles,
   resolveAttemptFsWorkspaceOnly,
   resolveOllamaCompatNumCtxEnabled,
   resolvePromptBuildHookResult,
+  resolvePromptModeForAttempt,
   resolvePromptModeForSession,
   shouldInjectOllamaCompatNumCtx,
   decodeHtmlEntitiesInObject,
@@ -145,6 +148,147 @@ describe("resolvePromptModeForSession", () => {
     expect(resolvePromptModeForSession(undefined)).toBe("full");
     expect(resolvePromptModeForSession("agent:main")).toBe("full");
     expect(resolvePromptModeForSession("agent:main:thread:abc")).toBe("full");
+  });
+});
+
+describe("resolvePromptModeForAttempt", () => {
+  it("keeps minimal mode for subagent sessions even when smart prompt loading is enabled", () => {
+    expect(
+      resolvePromptModeForAttempt({
+        sessionKey: "agent:main:subagent:child",
+        prompt: "hello",
+        messages: [],
+        smartPromptLoadingEnabled: true,
+        fallbackToFull: true,
+      }),
+    ).toEqual({ promptMode: "minimal" });
+  });
+
+  it("keeps full mode for top-level sessions when smart prompt loading is disabled", () => {
+    expect(
+      resolvePromptModeForAttempt({
+        sessionKey: "agent:main",
+        prompt: "hello",
+        messages: [],
+        smartPromptLoadingEnabled: false,
+        fallbackToFull: true,
+      }),
+    ).toEqual({ promptMode: "full" });
+  });
+
+  it("maps simple prompts to minimal mode for top-level sessions", () => {
+    expect(
+      resolvePromptModeForAttempt({
+        sessionKey: "agent:main",
+        prompt: "你好",
+        messages: [],
+        smartPromptLoadingEnabled: true,
+        fallbackToFull: true,
+      }),
+    ).toEqual({
+      promptMode: "minimal",
+      messageComplexity: "simple",
+    });
+  });
+
+  it("maps moderate prompts to full mode for top-level sessions", () => {
+    expect(
+      resolvePromptModeForAttempt({
+        sessionKey: "agent:main",
+        prompt: "帮我解释这个错误",
+        messages: [],
+        smartPromptLoadingEnabled: true,
+        fallbackToFull: true,
+      }),
+    ).toEqual({
+      promptMode: "full",
+      messageComplexity: "moderate",
+    });
+  });
+
+  it("upgrades to complex when recent assistant history includes tool calls", () => {
+    expect(
+      resolvePromptModeForAttempt({
+        sessionKey: "agent:main",
+        prompt: "继续",
+        messages: [
+          {
+            role: "assistant",
+            content: [
+              { type: "text", text: "working" },
+              { type: "toolCall", name: "read", toolCallId: "call-1", args: "{}" },
+            ],
+          } as unknown as AgentMessage,
+        ],
+        smartPromptLoadingEnabled: true,
+        fallbackToFull: true,
+      }),
+    ).toEqual({
+      promptMode: "full",
+      messageComplexity: "complex",
+    });
+  });
+});
+
+describe("resolveInjectedMemoryFiles", () => {
+  it("returns only injected memory bootstrap files", () => {
+    expect(
+      resolveInjectedMemoryFiles({
+        bootstrapFiles: [
+          {
+            name: "AGENTS.md",
+            path: "/ws/AGENTS.md",
+            kind: "bootstrap",
+            missing: false,
+          },
+          {
+            name: "MEMORY.md",
+            path: "/ws/MEMORY.md",
+            kind: "memory-primary",
+            missing: false,
+          },
+          {
+            name: "memory/2026-03-21.md",
+            path: "/ws/memory/2026-03-21.md",
+            kind: "memory-dated",
+            missing: false,
+          },
+          {
+            name: "memory/2026-03-20.md",
+            path: "/ws/memory/2026-03-20.md",
+            kind: "memory-dated",
+            missing: false,
+          },
+        ],
+        contextFiles: [
+          { path: "/ws/AGENTS.md", content: "agent rules" },
+          { path: "/ws/MEMORY.md", content: "long term memory" },
+          { path: "/ws/memory/2026-03-21.md", content: "today" },
+        ],
+      }),
+    ).toEqual(["MEMORY.md", "memory/2026-03-21.md"]);
+  });
+
+  it("skips missing or non-injected memory files", () => {
+    expect(
+      resolveInjectedMemoryFiles({
+        bootstrapFiles: [
+          {
+            name: "MEMORY.md",
+            path: "/ws/MEMORY.md",
+            kind: "memory-primary",
+            missing: true,
+          },
+          {
+            name: "memory/2026-03-21.md",
+            path: "/ws/memory/2026-03-21.md",
+            kind: "memory-dated",
+            missing: false,
+          },
+        ],
+        contextFiles: [],
+      }),
+    ).toEqual([]);
   });
 });
 

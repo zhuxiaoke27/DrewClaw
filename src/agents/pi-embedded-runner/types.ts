@@ -7,6 +7,9 @@ export type EmbeddedPiAgentMeta = {
   model: string;
   compactionCount?: number;
   promptTokens?: number;
+  promptMode?: "minimal" | "full";
+  messageComplexity?: "simple" | "moderate" | "complex";
+  memoryFilesLoaded?: string[];
   usage?: {
     input?: number;
     output?: number;

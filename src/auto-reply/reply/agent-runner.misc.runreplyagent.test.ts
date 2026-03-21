@@ -15,6 +15,7 @@ const runEmbeddedPiAgentMock = vi.fn();
 const runCliAgentMock = vi.fn();
 const runWithModelFallbackMock = vi.fn();
 const runtimeErrorMock = vi.fn();
+const trackTokenUsageMock = vi.fn();
 
 vi.mock("../../agents/model-fallback.js", () => ({
   runWithModelFallback: (params: {
@@ -58,6 +59,16 @@ vi.mock("../../runtime.js", async () => {
   };
 });
 
+vi.mock("../../agents/usage-metrics.js", async () => {
+  const actual = await vi.importActual<typeof import("../../agents/usage-metrics.js")>(
+    "../../agents/usage-metrics.js",
+  );
+  return {
+    ...actual,
+    trackTokenUsage: (params: unknown) => trackTokenUsageMock(params),
+  };
+});
+
 vi.mock("./queue.js", async () => {
   const actual = await vi.importActual<typeof import("./queue.js")>("./queue.js");
   return {
@@ -89,6 +100,7 @@ beforeEach(() => {
   runCliAgentMock.mockClear();
   runWithModelFallbackMock.mockClear();
   runtimeErrorMock.mockClear();
+  trackTokenUsageMock.mockClear();
   loadCronStoreMock.mockClear();
   // Default: no cron jobs in store.
   loadCronStoreMock.mockResolvedValue({ version: 1, jobs: [] });
@@ -1876,7 +1888,6 @@ describe("runReplyAgent optimization usage metrics", () => {
         .filter((name) => name === "MEMORY.md" || name.startsWith("memory/")) ?? [];
     expect(persistedMemoryFiles).toEqual(["MEMORY.md", "memory/2026-03-21.md"]);
   });
-
   it("does not track optimization usage metrics when diagnostics are disabled", async () => {
     runEmbeddedPiAgentMock.mockResolvedValueOnce({
       payloads: [{ text: "ok" }],

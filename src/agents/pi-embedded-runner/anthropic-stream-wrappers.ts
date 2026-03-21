@@ -23,6 +23,7 @@ const PI_AI_OAUTH_ANTHROPIC_BETAS = [
 type AnthropicServiceTier = "auto" | "standard_only";
 
 type CacheRetention = "none" | "short" | "long";
+const EPHEMERAL_CACHE_CONTROL = { type: "ephemeral" } as const;
 
 function isAnthropic1MModel(modelId: string): boolean {
   const normalized = modelId.trim().toLowerCase();
@@ -314,6 +315,139 @@ export function createAnthropicToolPayloadCompatibilityWrapper(
         return originalOnPayload?.(payload, model);
       },
     });
+  };
+}
+
+function isOpenRouterAnthropicModel(model: { provider?: unknown; id?: unknown }): boolean {
+  return (
+    typeof model.provider === "string" &&
+    model.provider.toLowerCase() === "openrouter" &&
+    typeof model.id === "string" &&
+    model.id.toLowerCase().startsWith("anthropic/")
+  );
+}
+
+function isPromptCachingEligibleModel(model: {
+  api?: unknown;
+  provider?: unknown;
+  id?: unknown;
+}): boolean {
+  if (
+    model.api === "anthropic-messages" &&
+    typeof model.provider === "string" &&
+    model.provider.toLowerCase() === "anthropic"
+  ) {
+    return true;
+  }
+  if (
+    typeof model.provider === "string" &&
+    model.provider.toLowerCase() === "amazon-bedrock" &&
+    typeof model.id === "string" &&
+    isAnthropicBedrockModel(model.id)
+  ) {
+    return true;
+  }
+  return isOpenRouterAnthropicModel(model);
+}
+
+function addCacheControlToContent(content: unknown): unknown {
+  if (typeof content === "string") {
+    return [{ type: "text", text: content, cache_control: EPHEMERAL_CACHE_CONTROL }];
+  }
+  if (!Array.isArray(content) || content.length === 0) {
+    return content;
+  }
+  const last = content[content.length - 1];
+  if (last && typeof last === "object") {
+    (last as Record<string, unknown>).cache_control = EPHEMERAL_CACHE_CONTROL;
+  }
+  return content;
+}
+
+function stripCacheControlFromContent(content: unknown): unknown {
+  if (!Array.isArray(content)) {
+    return content;
+  }
+  for (const block of content) {
+    if (block && typeof block === "object" && "cache_control" in block) {
+      delete (block as Record<string, unknown>).cache_control;
+    }
+  }
+  return content;
+}
+
+function addCacheControlToLastTool(tools: unknown): unknown {
+  if (!Array.isArray(tools) || tools.length === 0) {
+    return tools;
+  }
+  const last = tools[tools.length - 1];
+  if (last && typeof last === "object") {
+    (last as Record<string, unknown>).cache_control = EPHEMERAL_CACHE_CONTROL;
+  }
+  return tools;
+}
+
+function stripCacheControlFromTools(tools: unknown): unknown {
+  if (!Array.isArray(tools)) {
+    return tools;
+  }
+  for (const tool of tools) {
+    if (tool && typeof tool === "object" && "cache_control" in tool) {
+      delete (tool as Record<string, unknown>).cache_control;
+    }
+  }
+  return tools;
+}
+
+function applyPromptCachingPayloadPatch(
+  payloadObj: Record<string, unknown>,
+  enabled: boolean,
+): void {
+  if ("system" in payloadObj) {
+    payloadObj.system = enabled
+      ? addCacheControlToContent(payloadObj.system)
+      : stripCacheControlFromContent(payloadObj.system);
+  }
+  if (Array.isArray(payloadObj.messages)) {
+    for (const message of payloadObj.messages as Array<{ role?: unknown; content?: unknown }>) {
+      const role = typeof message.role === "string" ? message.role : "";
+      if (role !== "system" && role !== "developer") {
+        continue;
+      }
+      message.content = enabled
+        ? addCacheControlToContent(message.content)
+        : stripCacheControlFromContent(message.content);
+    }
+  }
+  if ("tools" in payloadObj) {
+    payloadObj.tools = enabled
+      ? addCacheControlToLastTool(payloadObj.tools)
+      : stripCacheControlFromTools(payloadObj.tools);
+  }
+}
+
+export function createAnthropicPromptCachingWrapper(
+  baseStreamFn: StreamFn | undefined,
+  enabled: boolean,
+): StreamFn {
+  const underlying = baseStreamFn ?? streamSimple;
+  return (model, context, options) => {
+    if (!isPromptCachingEligibleModel(model)) {
+      return underlying(model, context, options);
+    }
+
+    return streamWithPayloadPatch(
+      underlying,
+      model,
+      context,
+      {
+        ...options,
+        cacheRetention: enabled ? (options?.cacheRetention ?? "short") : "none",
+      },
+      (payloadObj) => {
+        applyPromptCachingPayloadPatch(payloadObj, enabled);
+      },
+    );
   };
 }
 

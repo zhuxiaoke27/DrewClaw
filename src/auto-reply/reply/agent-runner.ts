@@ -4,7 +4,10 @@ import { DEFAULT_CONTEXT_TOKENS } from "../../agents/defaults.js";
 import { resolveModelAuthMode } from "../../agents/model-auth.js";
 import { isCliProvider } from "../../agents/model-selection.js";
 import { queueEmbeddedPiMessage } from "../../agents/pi-embedded.js";
+import { trackTokenUsage } from "../../agents/usage-metrics.js";
 import { hasNonzeroUsage } from "../../agents/usage.js";
+import { detectComplexity, selectPromptMode } from "../../auto-reply/complexity-detection.js";
+import { getOptimizationFlags } from "../../config/optimization-flags.js";
 import {
   resolveAgentIdFromSessionKey,
   resolveSessionFilePath,
@@ -59,6 +62,54 @@ import { createTypingSignaler } from "./typing-mode.js";
 import type { TypingController } from "./typing.js";
 
 const BLOCK_REPLY_SEND_TIMEOUT_MS = 15_000;
+
+function recordOptimizationUsageMetrics(params: {
+  commandBody: string;
+  sessionId: string;
+  messageId?: string;
+  usage: NonNullable<ReturnType<typeof import("../../agents/usage.js").normalizeUsage>>;
+  promptTokensSnapshot?: number;
+  estimatedCost?: number;
+  promptMode?: "minimal" | "full";
+  messageComplexity?: "simple" | "moderate" | "complex";
+  memoryFilesLoaded?: string[];
+}) {
+  const flags = getOptimizationFlags();
+  const fallbackComplexity = detectComplexity(params.commandBody);
+  const messageComplexity = params.messageComplexity ?? fallbackComplexity.complexity;
+  const promptMode = params.promptMode ?? selectPromptMode(fallbackComplexity.complexity).mode;
+  const promptTokensTotal =
+    params.promptTokensSnapshot ??
+    (params.usage.input ?? 0) + (params.usage.cacheRead ?? 0) + (params.usage.cacheWrite ?? 0);
+
+  trackTokenUsage({
+    timestamp: new Date().toISOString(),
+    sessionId: params.sessionId,
+    messageId: params.messageId,
+    // Existing production paths only expose an aggregate prompt token snapshot here.
+    promptTokens: {
+      systemPrompt: 0,
+      memory: 0,
+      history: 0,
+      tools: 0,
+      userMessage: 0,
+      other: promptTokensTotal,
+    },
+    completionTokens: params.usage.output ?? 0,
+    cacheCreationTokens: params.usage.cacheWrite,
+    cacheReadTokens: params.usage.cacheRead,
+    conversationLength: 1,
+    messageComplexity,
+    promptMode,
+    memoryFilesLoaded: params.memoryFilesLoaded,
+    optimizationsEnabled: {
+      promptCaching: flags.promptCaching.enabled,
+      smartPromptLoading: flags.smartPromptLoading.enabled,
+      memoryOptimization: flags.memoryOptimization.enabled,
+    },
+    estimatedCost: params.estimatedCost ?? 0,
+  });
+}
 
 export async function runReplyAgent(params: {
   commandBody: string;
@@ -416,7 +467,7 @@ export async function runReplyAgent(params: {
     }
 
     const usage = runResult.meta?.agentMeta?.usage;
-    const promptTokens = runResult.meta?.agentMeta?.promptTokens;
+    const promptTokensSnapshot = runResult.meta?.agentMeta?.promptTokens;
     const modelUsed = runResult.meta?.agentMeta?.model ?? fallbackModel ?? defaultModel;
     const providerUsed =
       runResult.meta?.agentMeta?.provider ?? fallbackProvider ?? followupRun.run.provider;
@@ -470,7 +521,7 @@ export async function runReplyAgent(params: {
       sessionKey,
       usage,
       lastCallUsage: runResult.meta?.agentMeta?.lastCallUsage,
-      promptTokens,
+      promptTokens: promptTokensSnapshot,
       modelUsed,
       providerUsed,
       contextTokensUsed,
@@ -550,6 +601,17 @@ export async function runReplyAgent(params: {
         config: cfg,
       });
       const costUsd = estimateUsageCost({ usage, cost: costConfig });
+      recordOptimizationUsageMetrics({
+        commandBody,
+        sessionId: followupRun.run.sessionId,
+        messageId: sessionCtx.MessageSidFull ?? sessionCtx.MessageSid,
+        usage,
+        promptTokensSnapshot,
+        estimatedCost: costUsd,
+        promptMode: runResult.meta?.agentMeta?.promptMode,
+        messageComplexity: runResult.meta?.agentMeta?.messageComplexity,
+        memoryFilesLoaded: runResult.meta?.agentMeta?.memoryFilesLoaded,
+      });
       emitDiagnosticEvent({
         type: "model.usage",
         sessionKey,
